@@ -3,14 +3,83 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pocket Quarry</title>
-<style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #11141b; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; touch-action: none; }
-</style>
+<title>Flipstone — a voxel island that falls both ways</title>
+<link rel="stylesheet" href="./src/style.css">
 </head>
 <body>
-<canvas id="game" aria-label="Pocket Quarry: dig through the block ground, place blocks and bring up six gems"></canvas>
+<canvas id="stage" aria-label="Flipstone: a voxel sandbox on two islands where gravity can be reversed"></canvas>
+
+<div id="hud" class="hidden">
+  <div id="stats">
+    <div class="stat" id="sun-stat">
+      <span class="tag">SUNSTONES</span>
+      <span class="value" id="sun-value">0 / 12</span>
+      <div class="sun-bar"><i id="sun-fill"></i></div>
+    </div>
+    <div class="stat">
+      <span class="tag">LIVES</span>
+      <span class="value" id="life-value">◆◆◆</span>
+    </div>
+    <div class="stat" id="gravity-stat">
+      <span class="tag">GRAVITY</span>
+      <span class="value" id="gravity-value">▼ groundward</span>
+    </div>
+  </div>
+
+  <div id="crosshair"><span></span><span></span></div>
+
+  <div id="hotbar" role="listbox" aria-label="block palette"></div>
+
+  <div id="hint">G flip gravity &nbsp;·&nbsp; LMB mine &nbsp;·&nbsp; RMB place &nbsp;·&nbsp; WASD walk &nbsp;·&nbsp; Space jump &nbsp;·&nbsp; 1–6 blocks &nbsp;·&nbsp; R restart</div>
+  <div id="toast"></div>
+  <div id="flash"></div>
+</div>
+
+<section id="title" class="screen">
+  <div class="panel">
+    <h1 class="logo">FLIP<span>STONE</span></h1>
+    <p class="kicker">two islands. one law of gravity. twelve sunstones.</p>
+    <p class="blurb">
+      Tread the green lowland, break its blocks, build with them. Then press <b>G</b> and fall
+      <em>upward</em> onto the inverted sky island, where the ceiling is your floor and everything
+      you build hangs beneath you. Gather all twelve sunstones before the void takes your last life.
+    </p>
+    <div class="keys">
+      <span><b>WASD</b> walk</span><span><b>Mouse</b> look</span><span><b>Space</b> jump</span>
+      <span><b>LMB</b> mine</span><span><b>RMB</b> place</span><span><b>1–6</b> blocks</span>
+      <span><b>G</b> flip gravity</span><span><b>R</b> restart</span>
+    </div>
+    <button id="start-button" class="cta">Click to fall in</button>
+    <p class="tiny">pointer lock · desktop Chrome · sound on</p>
+  </div>
+</section>
+
+<section id="paused" class="screen hidden">
+  <div class="panel small">
+    <h2>Paused</h2>
+    <p>Click to grab the mouse again.</p>
+  </div>
+</section>
+
+<section id="win" class="screen hidden">
+  <div class="panel">
+    <h1 class="logo win-logo">ALL TWELVE</h1>
+    <p class="kicker">the sky island hums with light again</p>
+    <p class="blurb" id="win-line">You gathered every sunstone in 0:00.</p>
+    <button id="win-button" class="cta">Flip once more (R)</button>
+  </div>
+</section>
+
+<section id="gameover" class="screen hidden">
+  <div class="panel">
+    <h1 class="logo lose-logo">LOST TO THE VOID</h1>
+    <p class="kicker">three falls and the rock keeps your bones</p>
+    <p class="blurb" id="lose-line">You gathered 0 of 12 sunstones.</p>
+    <button id="lose-button" class="cta">Try again (R)</button>
+  </div>
+</section>
+
+<script src="./vendor/three.min.js"></script>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

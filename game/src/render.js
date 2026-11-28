@@ -1,138 +1,340 @@
-// Drawing: the visible tiles in flat colours, the digger, the aimed cell, the HUD (gems, clock,
-// the three blocks carried) and the title, pause, win and lost screens over the world.
-import { AIR, BLOCKS, GEMS, HOTBAR, PLAYER, TILE, VIEW } from './config.js';
-import { MODE_LOST, MODE_PAUSED, MODE_PLAY, MODE_TITLE, MODE_WON } from './game.js';
+// Everything the player sees: the world mesh, a two-sided sky, the hanging sunstones, the block the
+// crosshair targets, and the dust knocked loose by mining and building.
 
-const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+import { COLORS, VIEW } from './config.js';
+import { buildWorldGeometry } from './mesher.js';
 
-export function formatTime(seconds) {
-  const s = Math.floor(seconds);
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
-}
+export class View {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setClearColor(COLORS.fog, 1);
 
-export function createRenderer(canvas) {
-  canvas.width = VIEW.width;
-  canvas.height = VIEW.height;
-  const g = canvas.getContext('2d');
+    this.scene = new THREE.Scene();
+    this.scene.fog = new THREE.Fog(COLORS.fog, 52, 190);
 
-  function drawTiles(game) {
-    const { world, camera } = game;
-    const x0 = Math.floor(camera.x / TILE);
-    const y0 = Math.floor(camera.y / TILE);
-    for (let y = y0; y <= y0 + VIEW.height / TILE + 1; y += 1) {
-      for (let x = x0; x <= x0 + VIEW.width / TILE + 1; x += 1) {
-        const id = world.get(x, y);
-        if (id === AIR) continue;
-        const sx = Math.round(x * TILE - camera.x);
-        const sy = Math.round(y * TILE - camera.y);
-        g.fillStyle = BLOCKS[id].color;
-        g.fillRect(sx, sy, TILE, TILE);
-        g.strokeStyle = "rgba(0,0,0,0.18)";
-        g.lineWidth = 1;
-        g.strokeRect(sx + 0.5, sy + 0.5, TILE - 1, TILE - 1);
+    this.camera = new THREE.PerspectiveCamera(VIEW.fov, 1, VIEW.near, VIEW.far);
+    this.camera.rotation.order = 'YXZ';
+
+    this.gravity = 1;
+    this.gravityTarget = 1;
+    this.skyColors = {
+      low: new THREE.Color(COLORS.skyLow),
+      high: new THREE.Color(COLORS.skyHigh),
+      lowUp: new THREE.Color(COLORS.skyUpLow),
+      highUp: new THREE.Color(COLORS.skyUpHigh),
+      glow: new THREE.Color(COLORS.glow),
+      glowUp: new THREE.Color(COLORS.glowUp),
+      fog: new THREE.Color(COLORS.fog),
+      fogUp: new THREE.Color(COLORS.fogUp),
+    };
+
+    this.buildSky();
+    this.buildSun();
+    this.buildStars();
+    this.buildSunstones();
+    this.buildHighlight();
+    this.buildParticles();
+    this.worldMesh = null;
+    this.worldMaterial = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, fog: true });
+    this.resize();
+  }
+
+  // ---------------------------------------------------------------- sky
+  buildSky() {
+    const geometry = new THREE.SphereGeometry(240, 24, 16);
+    this.skyMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        topColor: { value: this.skyColors.high.clone() },
+        bottomColor: { value: this.skyColors.low.clone() },
+        glowColor: { value: this.skyColors.glow.clone() },
+      },
+      vertexShader: `
+        varying vec3 vPos;
+        void main() {
+          vPos = position;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 topColor;
+        uniform vec3 bottomColor;
+        uniform vec3 glowColor;
+        varying vec3 vPos;
+        void main() {
+          float h = normalize(vPos).y * 0.5 + 0.5;
+          vec3 sky = mix(bottomColor, topColor, pow(clamp(h, 0.0, 1.0), 2.1));
+          float band = exp(-abs(h - 0.5) * 6.0);
+          sky += glowColor * band * 0.22;
+          gl_FragColor = vec4(sky, 1.0);
+        }
+      `,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+    });
+    this.sky = new THREE.Mesh(geometry, this.skyMaterial);
+    this.sky.renderOrder = -10;
+    this.scene.add(this.sky);
+  }
+
+  /** A soft luminous disc: warm sun below, cold moon above once gravity is reversed. */
+  buildSun() {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    const grad = ctx.createRadialGradient(64, 64, 4, 64, 64, 64);
+    grad.addColorStop(0, 'rgba(255, 252, 235, 1)');
+    grad.addColorStop(0.24, 'rgba(255, 236, 186, 0.95)');
+    grad.addColorStop(0.55, 'rgba(255, 205, 130, 0.22)');
+    grad.addColorStop(1, 'rgba(255, 190, 120, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 128, 128);
+    this.sunMaterial = new THREE.SpriteMaterial({
+      map: new THREE.CanvasTexture(canvas),
+      color: 0xffffff,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false,
+      fog: false,
+    });
+    this.sun = new THREE.Sprite(this.sunMaterial);
+    this.sun.scale.set(46, 46, 1);
+    this.sun.renderOrder = -8;
+    this.scene.add(this.sun);
+  }
+
+  buildStars() {
+    const count = 700;
+    const positions = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(2 * Math.random() - 1);
+      const r = 200;
+      positions[i * 3] = Math.sin(phi) * Math.cos(theta) * r;
+      positions[i * 3 + 1] = Math.cos(phi) * r;
+      positions[i * 3 + 2] = Math.sin(phi) * Math.sin(theta) * r;
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    this.starMaterial = new THREE.PointsMaterial({
+      color: 0xd8fff4,
+      size: 1.9,
+      sizeAttenuation: false,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      fog: false,
+    });
+    this.stars = new THREE.Points(geometry, this.starMaterial);
+    this.stars.renderOrder = -9;
+    this.scene.add(this.stars);
+  }
+
+  // ---------------------------------------------------------------- world mesh
+  setWorld(world) {
+    if (this.worldMesh) {
+      this.scene.remove(this.worldMesh);
+      this.worldMesh.geometry.dispose();
+    }
+    const geometry = buildWorldGeometry(world);
+    this.worldMesh = new THREE.Mesh(geometry, this.worldMaterial);
+    this.scene.add(this.worldMesh);
+  }
+
+  // ---------------------------------------------------------------- sunstones
+  buildSunstones() {
+    this.sunGroup = new THREE.Group();
+    this.scene.add(this.sunGroup);
+    this.sunMeshes = [];
+
+    const glowCanvas = document.createElement('canvas');
+    glowCanvas.width = glowCanvas.height = 64;
+    const ctx = glowCanvas.getContext('2d');
+    const grad = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+    grad.addColorStop(0, 'rgba(255, 246, 205, 0.95)');
+    grad.addColorStop(0.35, 'rgba(255, 199, 92, 0.55)');
+    grad.addColorStop(1, 'rgba(255, 170, 60, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 64, 64);
+    const glowTexture = new THREE.CanvasTexture(glowCanvas);
+    this.glowMaterial = new THREE.SpriteMaterial({
+      map: glowTexture,
+      color: 0xffc65c,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+
+    const coreGeometry = new THREE.OctahedronGeometry(0.34, 0);
+    this.sunstoneMaterial = new THREE.MeshBasicMaterial({ color: COLORS.sunstone, fog: false });
+    this.sunRingMaterial = new THREE.MeshBasicMaterial({ color: 0xfff3c4, wireframe: true, fog: false, transparent: true, opacity: 0.5 });
+  }
+
+  /** Rebuild the hanging crystals from the world's remaining sunstone spots. */
+  syncSunstones(world) {
+    for (const mesh of this.sunMeshes) {
+      this.sunGroup.remove(mesh.core);
+      this.sunGroup.remove(mesh.halo);
+      mesh.core.geometry.dispose();
+    }
+    this.sunMeshes = [];
+    for (const stone of world.sunstones) {
+      if (stone.taken) continue;
+      const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.33, 0), this.sunstoneMaterial);
+      core.position.set(stone.x, stone.y, stone.z);
+      const halo = new THREE.Sprite(this.glowMaterial);
+      halo.position.copy(core.position);
+      halo.scale.set(2.6, 2.6, 1);
+      this.sunGroup.add(core);
+      this.sunGroup.add(halo);
+      this.sunMeshes.push({ core, halo, base: stone.y, phase: Math.random() * Math.PI * 2, stone });
+    }
+  }
+
+  // ---------------------------------------------------------------- targeting box
+  buildHighlight() {
+    const geometry = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.004, 1.004, 1.004));
+    const material = new THREE.LineBasicMaterial({ color: 0xfff0b8, transparent: true, opacity: 0.85, fog: false });
+    this.highlight = new THREE.LineSegments(geometry, material);
+    this.highlight.visible = false;
+    this.scene.add(this.highlight);
+  }
+
+  showTarget(hit) {
+    if (!hit) {
+      this.highlight.visible = false;
+      return;
+    }
+    this.highlight.visible = true;
+    this.highlight.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
+  }
+
+  // ---------------------------------------------------------------- particles
+  buildParticles() {
+    const capacity = 140;
+    const geometry = new THREE.BoxGeometry(0.15, 0.15, 0.15);
+    const material = new THREE.MeshBasicMaterial({ vertexColors: false, fog: true });
+    this.particles = new THREE.InstancedMesh(geometry, material, capacity);
+    this.particles.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.particles.count = capacity;
+    this.particles.frustumCulled = false;
+    this.scene.add(this.particles);
+
+    this.particleState = [];
+    for (let i = 0; i < capacity; i++) {
+      this.particleState.push({ life: 0, max: 1, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, size: 1 });
+      this.particles.setColorAt(i, new THREE.Color(0xffffff));
+    }
+    this.particleCursor = 0;
+    this.transform = new THREE.Object3D();
+  }
+
+  burst(x, y, z, color, count = 14, spread = 3.4, lift = 2.2) {
+    const base = new THREE.Color(color);
+    for (let i = 0; i < count; i++) {
+      const slot = this.particleCursor;
+      const p = this.particleState[slot];
+      this.particleCursor = (this.particleCursor + 1) % this.particleState.length;
+      p.x = x + (Math.random() - 0.5) * 0.7;
+      p.y = y + (Math.random() - 0.5) * 0.7;
+      p.z = z + (Math.random() - 0.5) * 0.7;
+      p.vx = (Math.random() - 0.5) * spread;
+      p.vy = Math.random() * lift * (this.gravityTarget > 0 ? 1 : -1) + (this.gravityTarget > 0 ? 0.6 : -0.6);
+      p.vz = (Math.random() - 0.5) * spread;
+      p.life = p.max = 0.5 + Math.random() * 0.5;
+      p.size = 0.6 + Math.random() * 0.8;
+      const tint = base.clone();
+      tint.offsetHSL((Math.random() - 0.5) * 0.04, 0, (Math.random() - 0.5) * 0.18);
+      this.particles.setColorAt(slot, tint);
+    }
+    if (this.particles.instanceColor) this.particles.instanceColor.needsUpdate = true;
+  }
+
+  updateParticles(dt) {
+    const gravity = 13 * this.gravity;
+    for (let i = 0; i < this.particleState.length; i++) {
+      const p = this.particleState[i];
+      if (p.life <= 0) {
+        this.transform.position.set(0, -1000, 0);
+        this.transform.scale.setScalar(0.001);
+      } else {
+        p.life -= dt;
+        p.vy -= gravity * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.z += p.vz * dt;
+        const k = Math.max(0, p.life / p.max);
+        this.transform.position.set(p.x, p.y, p.z);
+        this.transform.scale.setScalar(p.size * (0.35 + k * 0.65));
+        this.transform.rotation.set(p.life * 6, p.life * 4, 0);
       }
+      this.transform.updateMatrix();
+      this.particles.setMatrixAt(i, this.transform.matrix);
     }
+    this.particles.instanceMatrix.needsUpdate = true;
   }
 
-  function drawPlayer(game) {
-    const b = game.player.body;
-    const px = b.x * TILE - game.camera.x;
-    const py = b.y * TILE - game.camera.y;
-    g.fillStyle = '#f2d14b';
-    g.fillRect(px, py, PLAYER.width * TILE, PLAYER.height * TILE);
-    g.fillStyle = '#1d1d1d';
-    g.fillRect(px + (b.facing > 0 ? PLAYER.width * TILE - 8 : 4), py + 8, 4, 4);
+  // ---------------------------------------------------------------- frame
+  setGravity(gravity) {
+    this.gravityTarget = gravity;
   }
 
-  function drawAim(game, mouse) {
-    const cell = game.cellAt(mouse.x, mouse.y);
-    if (!game.player.reaches(cell.x, cell.y)) return;
-    g.strokeStyle = '#ffffff';
-    g.lineWidth = 2;
-    g.strokeRect(cell.x * TILE - game.camera.x + 1, cell.y * TILE - game.camera.y + 1, TILE - 2, TILE - 2);
-  }
+  update(dt, camera) {
+    this.gravity += (this.gravityTarget - this.gravity) * Math.min(1, dt * 4.5);
 
-  function drawHud(game) {
-    const { run } = game;
-    g.fillStyle = '#ffffff';
-    g.font = `bold 22px ${FONT}`;
-    g.textAlign = 'left';
-    g.fillText(`Gems ${run.gems} / ${GEMS}    Time ${formatTime(run.time)}`, 20, 36);
-    g.font = `16px ${FONT}`;
-    g.fillText('Sand falls when nothing holds it up', 20, 60);
-    HOTBAR.forEach((id, i) => {
-      const x = VIEW.width / 2 - 96 + i * 64;
-      const y = VIEW.height - 72;
-      g.fillStyle = 'rgba(0,0,0,0.5)';
-      g.fillRect(x, y, 56, 56);
-      g.fillStyle = BLOCKS[id].color;
-      g.fillRect(x + 12, y + 8, 32, 32);
-      g.strokeStyle = i === run.slot ? '#ffffff' : '#555555';
-      g.lineWidth = 3;
-      g.strokeRect(x, y, 56, 56);
-      g.fillStyle = '#ffffff';
-      g.font = `14px ${FONT}`;
-      g.textAlign = 'center';
-      g.fillText(String(run.carried[id]), x + 28, y + 54);
-    });
-    if (run.message) {
-      g.textAlign = 'center';
-      g.font = `bold 20px ${FONT}`;
-      g.fillText(run.message, VIEW.width / 2, 110);
+    const upside = (1 - this.gravity) / 2;
+    const blend = Math.min(1, dt * 3);
+    this.skyMaterial.uniforms.bottomColor.value.lerp(this.skyColors.low.clone().lerp(this.skyColors.lowUp, upside), blend);
+    this.skyMaterial.uniforms.topColor.value.lerp(this.skyColors.high.clone().lerp(this.skyColors.highUp, upside), blend);
+    this.skyMaterial.uniforms.glowColor.value.lerp(this.skyColors.glow.clone().lerp(this.skyColors.glowUp, upside), blend);
+    this.scene.fog.color.lerp(this.skyColors.fog.clone().lerp(this.skyColors.fogUp, upside), blend);
+    this.starMaterial.opacity += (Math.max(0, upside) * 0.9 - this.starMaterial.opacity) * blend;
+    this.sunMaterial.color.lerp(new THREE.Color(upside > 0.5 ? 0xbfe6ff : 0xffffff), blend);
+    // Sunstones warm toward gold again as they near the camera's sky.
+    this.sunstoneMaterial.color.lerp(
+      new THREE.Color(upside > 0.5 ? 0xbfe6ff : COLORS.sunstone),
+      Math.min(1, dt * 2.5),
+    );
+
+    const time = performance.now() / 1000;
+    for (const mesh of this.sunMeshes) {
+      const bob = Math.sin(time * 1.7 + mesh.phase) * 0.16;
+      mesh.core.position.y = mesh.base + bob;
+      mesh.core.rotation.y = time * 1.1 + mesh.phase;
+      mesh.core.rotation.x = time * 0.6;
+      mesh.halo.position.y = mesh.core.position.y;
+      const pulse = 2.3 + Math.sin(time * 2.4 + mesh.phase) * 0.3;
+      mesh.halo.scale.set(pulse, pulse, 1);
     }
-  }
 
-  function card(lines) {
-    g.fillStyle = 'rgba(0,0,0,0.6)';
-    g.fillRect(0, 0, VIEW.width, VIEW.height);
-    g.fillStyle = '#ffffff';
-    g.textAlign = 'center';
-    lines.forEach(([text, size, y]) => {
-      g.font = `${size >= 40 ? 'bold ' : ''}${size}px ${FONT}`;
-      g.fillText(text, VIEW.width / 2, y);
-    });
-  }
-
-  /** Paint the whole frame for `game` in its mode, `best` the best time kept (0 for none). */
-  function draw(game, mouse, best) {
-    g.fillStyle = '#9fd0ee';
-    g.fillRect(0, 0, VIEW.width, VIEW.height);
-    drawTiles(game);
-    drawPlayer(game);
-    const { run } = game;
-    if (run.mode === MODE_PLAY) {
-      drawAim(game, mouse);
-      drawHud(game);
-    } else if (run.mode === MODE_TITLE) {
-      card([
-        ['Pocket Quarry', 64, 250],
-        ['Dig through the ground and bring up all six gems.', 22, 310],
-        ['A / D walk, W or Space jump, left click dig, right click place, 1 to 3 pick a block', 18, 350],
-        ['Watch out: sand falls when nothing holds it up, so a shaft under sand caves in. Keep out of the lava.', 18, 380],
-        ['Press Space or click to start', 24, 450],
-        [best > 0 ? `Best time ${formatTime(best)}` : '', 18, 490],
-      ]);
-    } else if (run.mode === MODE_PAUSED) {
-      drawHud(game);
-      card([
-        ['Paused', 48, 330],
-        ['Press P or Space to go on', 22, 380],
-      ]);
-    } else if (run.mode === MODE_WON) {
-      card([
-        ['All six gems dug', 48, 290],
-        [`Time ${formatTime(run.time)}`, 30, 350],
-        [`${run.dug} blocks dug, ${run.placed} placed${best > 0 ? `, best ${formatTime(best)}` : ''}`, 20, 390],
-        ['Press Space to dig a new quarry', 22, 450],
-      ]);
-    } else if (run.mode === MODE_LOST) {
-      card([
-        [run.message || 'Run over', 48, 290],
-        [`${run.gems} of ${GEMS} gems in ${formatTime(run.time)}`, 26, 350],
-        ['Press Space to try a new quarry', 22, 420],
-      ]);
+    if (this.sky) this.sky.position.set(camera.position.x, 0, camera.position.z);
+    if (this.stars) this.stars.position.set(camera.position.x, 0, camera.position.z);
+    if (this.sun) {
+      const dirY = 0.62 * this.gravity;
+      this.sun.position.set(
+        camera.position.x + 96,
+        camera.position.y + dirY * 128,
+        camera.position.z - 104,
+      );
+      this.sunMaterial.opacity = 0.85;
     }
+    this.updateParticles(dt);
   }
 
-  return { draw };
+  render() {
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  resize() {
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    this.renderer.setSize(width, height, false);
+    this.camera.aspect = width / Math.max(1, height);
+    this.camera.updateProjectionMatrix();
+  }
 }
+

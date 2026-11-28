@@ -1,62 +1,98 @@
-// Keyboard and mouse. Held keys walk and jump; the mouse aims at a cell; left click digs and right
-// click places; 1 to 3 pick the block. One-shot presses (start, pause, restart) are queued as bit
-// flags and taken once by the loop.
+// Keyboard, mouse and pointer lock: held keys for walking, one-shot callbacks for everything else.
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
+import { VIEW } from './config.js';
 
-export function createInput(canvas, view) {
-  const held = new Set();
-  const mouse = { x: view.width / 2, y: view.height / 2, dig: false, place: false };
-  let actions = 0;
-  let slot = -1;
+export class Input {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.held = new Set();
+    this.lookX = 0;
+    this.lookY = 0;
+    this.handlers = { mine: [], place: [], flip: [], restart: [], slot: [], pause: [], resume: [] };
+    this.locked = false;
+    this.frameMine = false;
+    this.framePlace = false;
 
-  window.addEventListener('keydown', (event) => {
-    if (['Space', 'Enter'].includes(event.code) && !event.repeat) actions |= ACTION_CONFIRM;
-    if (['KeyP', 'Escape'].includes(event.code) && !event.repeat) actions |= ACTION_PAUSE;
-    if (/^Digit[1-3]$/.test(event.code)) slot = Number(event.code.slice(5)) - 1;
-    held.add(event.code);
-    if (event.code.startsWith('Arrow') || event.code === 'Space') event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => held.delete(event.code));
-  window.addEventListener('blur', () => held.clear());
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
-  canvas.addEventListener('pointermove', (event) => {
-    const box = canvas.getBoundingClientRect();
-    mouse.x = ((event.clientX - box.left) / box.width) * view.width;
-    mouse.y = ((event.clientY - box.top) / box.height) * view.height;
-  });
-  canvas.addEventListener('pointerdown', (event) => {
-    if (event.button === 0) mouse.dig = true;
-    if (event.button === 2) mouse.place = true;
-    actions |= ACTION_CONFIRM;
-  });
+    window.addEventListener('keydown', (event) => this.onKeyDown(event));
+    window.addEventListener('keyup', (event) => this.held.delete(event.code));
+    window.addEventListener('blur', () => this.held.clear());
 
-  return {
-    mouse,
-    move() {
-      const left = held.has('KeyA') || held.has('ArrowLeft');
-      const right = held.has('KeyD') || held.has('ArrowRight');
-      return (right ? 1 : 0) - (left ? 1 : 0);
-    },
-    jump() {
-      return held.has('KeyW') || held.has('ArrowUp') || held.has('Space');
-    },
-    takeSlot() {
-      const taken = slot;
-      slot = -1;
-      return taken;
-    },
-    takeClicks() {
-      const clicks = { dig: mouse.dig, place: mouse.place };
-      mouse.dig = false;
-      mouse.place = false;
-      return clicks;
-    },
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
-  };
+    canvas.addEventListener('mousedown', (event) => this.onMouseDown(event));
+    canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+
+    document.addEventListener('pointerlockchange', () => {
+      this.locked = document.pointerLockElement === this.canvas;
+      if (!this.locked) this.emit('pause');
+    });
+    document.addEventListener('mousemove', (event) => {
+      if (!this.locked) return;
+      this.lookX += event.movementX * VIEW.sensitivity;
+      this.lookY += event.movementY * VIEW.sensitivity;
+    });
+  }
+
+  on(name, handler) {
+    this.handlers[name].push(handler);
+  }
+
+  emit(name, value) {
+    for (const handler of this.handlers[name]) handler(value);
+  }
+
+  onKeyDown(event) {
+    const code = event.code;
+    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(code)) event.preventDefault();
+    if (!this.held.has(code)) {
+      if (code === 'KeyG') this.emit('flip');
+      if (code === 'KeyR') this.emit('restart');
+      if (code.startsWith('Digit')) {
+        const slot = Number(code.slice(5));
+        if (slot >= 1 && slot <= 6) this.emit('slot', slot - 1);
+      }
+      if (code === 'Space') this.jumpPressed = true;
+    }
+    this.held.add(code);
+  }
+
+  onMouseDown(event) {
+    if (!this.locked) {
+      this.lock();
+      this.emit('resume');
+      return;
+    }
+    if (event.button === 0) this.frameMine = true;
+    if (event.button === 2) this.framePlace = true;
+  }
+
+  lock() {
+    if (this.canvas.requestPointerLock) this.canvas.requestPointerLock();
+  }
+
+  move() {
+    const forward = (this.held.has('KeyW') ? 1 : 0) - (this.held.has('KeyS') ? 1 : 0);
+    const right = (this.held.has('KeyD') ? 1 : 0) - (this.held.has('KeyA') ? 1 : 0);
+    return {
+      forward,
+      right,
+      sprint: this.held.has('ShiftLeft') || this.held.has('ShiftRight'),
+      jump: this.held.has('Space'),
+    };
+  }
+
+  /** Mouse movement since the last frame, consumed once. */
+  takeLook() {
+    const dx = this.lookX;
+    const dy = this.lookY;
+    this.lookX = 0;
+    this.lookY = 0;
+    return { dx, dy };
+  }
+
+  takeClicks() {
+    const mine = this.frameMine;
+    const place = this.framePlace;
+    this.frameMine = false;
+    this.framePlace = false;
+    return { mine, place };
+  }
 }

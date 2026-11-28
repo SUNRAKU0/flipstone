@@ -1,78 +1,135 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one starts a fresh world from the seed
-// and plays the real rules forward: the digger walks, digs a shaft down toward the nearest gems and
-// builds a few blocks (the sand falls, as the twist says), so the same seed always gives the same frame.
-import { GEM, LAVA, STEP } from './config.js';
-import { MODE_PLAY, MODE_TITLE } from './game.js';
+// Staged scenes for the entry's screenshots: ?shot=start|play|twist|win builds a world state, parks
+// the camera on it and flips window.__shotReady when the frame is up.
 
-/** Hold the controls for `seconds` of play. */
-function play(game, seconds, controls) {
-  for (let t = 0; t < seconds; t += STEP) game.step(STEP, { move: 0, jump: false, slot: -1, dig: false, place: false, mouse: { x: 0, y: 0 }, ...controls });
+import { BLOCK, BODY, ISLANDS, SUNSTONE_TOTAL } from './config.js';
+
+/** Point the body at a world position from where it stands. */
+function pose(game, x, y, z, target) {
+  const player = game.player;
+  player.pos.x = x;
+  player.pos.y = y;
+  player.pos.z = z;
+  player.vel.x = player.vel.y = player.vel.z = 0;
+  const eyeY = y + BODY.eye;
+  const dx = target[0] - x;
+  const dy = target[1] - eyeY;
+  const dz = target[2] - z;
+  player.yaw = Math.atan2(-dx, -dz);
+  player.pitch = Math.atan2(dy, Math.hypot(dx, dz));
 }
 
-/** Dig straight down under the digger (both columns its body stands on) `depth` tiles, a tile at a time, falling as it goes. */
-function digDown(game, depth) {
-  for (let i = 0; i < depth; i += 1) {
-    const b = game.player.body;
-    const y = Math.floor(b.y + 1.75);
-    game.digAt(Math.floor(b.x), y);
-    game.digAt(Math.floor(b.x + 0.74), y);
-    play(game, 0.3, {});
+function settle(game, delay = 500) {
+  game.frozen = true;
+  game.updateCamera();
+  game.view.update(0.016, game.view.camera);
+  game.view.render();
+  setTimeout(() => {
+    window.__shotReady = true;
+  }, delay);
+}
+
+/** A low wall and a glass step or two, so the shots show blocks placed as well as broken. */
+function raiseStones(world, ground) {
+  for (let x = 33; x <= 36; x++) {
+    world.set(x, ground + 1, 47, BLOCK.CINDER);
+    world.set(x, ground + 2, 47, x === 36 ? BLOCK.PRISM : BLOCK.CINDER);
+  }
+  world.set(37, ground + 1, 46, BLOCK.PRISM);
+  world.set(37, ground + 1, 45, BLOCK.PRISM);
+  world.set(37, ground + 1, 44, BLOCK.CHALK);
+  world.set(32, ground + 1, 45, BLOCK.VOIDWOOD);
+  world.set(32, ground + 2, 45, BLOCK.VOIDWOOD);
+  world.set(32, ground + 3, 45, BLOCK.SOD);
+  // A dug-out pit with a slate lip, showing mining.
+  for (let x = 28; x <= 30; x++) {
+    for (let z = 36; z <= 38; z++) {
+      world.set(x, ground, z, BLOCK.AIR);
+      world.set(x, ground - 1, z, x === 29 && z === 37 ? BLOCK.CINDER : BLOCK.AIR);
+    }
   }
 }
 
-/** Dig the cells beside the digger, `steps` columns toward `side` (-1 or 1), walking into the gap. */
-function tunnel(game, side, steps) {
-  for (let i = 0; i < steps; i += 1) {
-    const b = game.player.body;
-    const x = Math.floor(b.x + 0.35) + side;
-    const y = Math.floor(b.y + 1.2);
-    game.digAt(x, y);
-    game.digAt(x, y - 1);
-    play(game, 0.1, { move: side });
-  }
-}
+export function applyShot(game, name) {
+  const world = game.world;
+  const hud = game.hud;
 
-/**
- * Set `game` to the named scene (start, play or end; any other name is start), returning the best time
- * the screen shows.
- */
-export function stageShot(name, game) {
-  game.reset();
-  if (name !== 'play' && name !== 'end') {
-    game.run.mode = MODE_TITLE;
-    return 0;
-  }
-  game.run.mode = MODE_PLAY;
-  play(game, 0.5, {});
-  // Walk to the column above the shallowest gem and dig down to its row, then tunnel to it.
-  const b = game.player.body;
-  const gems = game.world.state.gems.slice().sort((p, q) => p[1] - q[1] || Math.abs(p[0] - b.x) - Math.abs(q[0] - b.x));
-  const [gx, gy] = gems[0];
-  const side = gx > b.x ? 1 : -1;
-  for (let i = 0; i < 400 && Math.floor(game.player.body.x + 0.35) !== gx - side * 3; i += 1) play(game, 0.05, { move: side, jump: true });
-  play(game, 0.6, {});
-  digDown(game, Math.max(0, gy - Math.floor(game.player.body.y + 1.7) + 1));
-  tunnel(game, side, 4);
-  if (game.world.get(gx, gy) === GEM) game.digAt(gx, gy);
-  // Build a short stair back up: dirt, then sand on it, which holds; sand placed over the gap would drop.
-  game.run.slot = 0;
-  const px = Math.floor(game.player.body.x + 0.35) - side;
-  const py = Math.floor(game.player.body.y);
-  game.placeAt(px, py);
-  game.run.slot = 1;
-  game.placeAt(px, py - 1);
-  play(game, 1.2, {});
-  game.run.time += 71;
-  game.run.message = `Gem ${game.run.gems} of 6`;
-  if (name === 'end') {
-    // Head for the nearest lava pool and dig down into it, as a greedy digger does: the run ends in the lava.
-    let lavaX = -1;
-    for (let x = 0; x < game.world.width; x += 1) if (game.world.get(x, game.world.height - 3) === LAVA && (lavaX < 0 || Math.abs(x - game.player.body.x) < Math.abs(lavaX - game.player.body.x))) lavaX = x;
-    const way = lavaX > game.player.body.x ? 1 : -1;
-    for (let i = 0; i < 60 && (lavaX + 0.5 - (game.player.body.x + 0.375)) * way > 0.5; i += 1) tunnel(game, way, 1);
-    for (let i = 0; i < 60 && game.run.mode === MODE_PLAY; i += 1) digDown(game, 1);
-    game.run.time += 40;
-  }
-  return 0;
-}
+  hud.toast('', 0);
+  game.state = 'playing';
+  game.hud.showScreen(null);
+  game.hud.showHud(true);
+  game.frozen = true;
 
+  if (name === 'start') {
+    game.state = 'title';
+    hud.showHud(false);
+    hud.showScreen('title');
+    game.view.setGravity(1);
+    pose(game, 14, 33, 79, [44, 34, 32]);
+    settle(game, 700);
+    return;
+  }
+
+  if (name === 'play') {
+    const ground = world.findLowlandTop(40, 40);
+    raiseStones(world, ground);
+    game.view.setWorld(world);
+    game.player.gravity = 1;
+    game.view.setGravity(1);
+    hud.setGravity(false);
+    game.collected = 3;
+    hud.setSunstones(3, SUNSTONE_TOTAL);
+    hud.setLives(3, 3);
+    const px = 27, pz = 55;
+    const gy = world.findLowlandTop(px, pz);
+    pose(game, px + 0.5, gy + 1.05, pz + 0.5, [44, 32, 34]);
+    settle(game, 600);
+    return;
+  }
+
+  if (name === 'twist') {
+    // A glass walkway built along the sky island's underside, with a cinderbrick stair hanging off it.
+    let bottom = world.findSkyBottom(50, 34);
+    if (bottom < 0) bottom = ISLANDS.sky.underside;
+    const deck = bottom - 1;
+    for (let x = 40; x <= 58; x++) {
+      world.set(x, deck, 34, x % 7 === 0 ? BLOCK.CHALK : BLOCK.PRISM);
+      if (x >= 48) world.set(x, deck, 35, BLOCK.PRISM);
+    }
+    // A stair of cinderbrick and voidwood hanging off the walkway's far end.
+    for (let i = 1; i <= 4; i++) {
+      world.set(41, deck - i, 34, BLOCK.CINDER);
+      world.set(42, deck - i, 34, i < 4 ? BLOCK.CINDER : BLOCK.VOIDWOOD);
+    }
+    world.set(40, deck - 1, 35, BLOCK.SOD);
+    world.set(40, deck - 2, 35, BLOCK.SOD);
+    world.set(58, deck - 1, 34, BLOCK.CHALK);
+    game.view.setWorld(world);
+    game.view.syncSunstones(world);
+
+    game.player.gravity = -1;
+    game.view.setGravity(-1);
+    hud.setGravity(true);
+    game.collected = 7;
+    hud.setSunstones(7, SUNSTONE_TOTAL);
+    hud.setLives(2, 3);
+    pose(game, 78, deck - 12, 49, [44, deck - 3, 33]);
+    settle(game, 900);
+    return;
+  }
+
+  if (name === 'win') {
+    game.state = 'won';
+    game.collected = SUNSTONE_TOTAL;
+    hud.setSunstones(SUNSTONE_TOTAL, SUNSTONE_TOTAL);
+    hud.showHud(false);
+    hud.showScreen('win');
+    document.getElementById('win-line').textContent =
+      'Twelve sunstones, both islands turned inside out, in 3:47. The sky island hums.';
+    game.view.setGravity(1);
+    pose(game, 24, 31, 65, [45, 34, 33]);
+    settle(game, 700);
+    return;
+  }
+
+  settle(game, 400);
+}
