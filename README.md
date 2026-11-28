@@ -4,44 +4,45 @@
 
 # Flipstone
 
-A small voxel sandbox that hangs in the sky. A green lowland floats in the blue, and far above it
-the same island hangs upside down. You can mine it, build on it, and — this is the twist — **turn
-gravity over**. Press `G` and you fall *up* onto the sky island's underside, where its ceiling becomes
-your floor and every block you place hangs downward. Flip pads set into both islands do the same when
-you walk over them.
+Flipstone is a small voxel sandbox floating in a violet sky: a green lowland below, and far above it the same island turned upside down, roots and all. You mine it, build on it and explore it — and whenever you like, you can make gravity change its mind and fall upward onto the underside of the sky island, where the ceiling becomes your floor.
 
-Collect all **12 sunstones** — six on the lowland, six under the sky island — to reach daylight.
-The void below and the void above each cost a life; three falls end the run, and `R` starts fresh.
-The world is built from six carryable blocks (Verdant Sod, Hush Slate, Cinderbrick, Prismglass,
-Voidwood, Chalkrock), everything is hand-painted pixel art generated in code, and all sound is
-synthesised with the Web Audio API — no assets, no network requests.
+The twist is that both islands are inhabitable at once. Dig a shaft through the lowland and you can see the far sky through it; stand on the sky island's ceiling and the lowland hangs below your boots. Flip pads scattered on both surfaces do the same trick without the keypress.
+
+## The goal
+
+Gather all **12 sunstones** — six dusted across the lowland, six hanging beneath the sky island. You have **3 lives**: falling off either island into open sky costs one. Mine, place, and flip your way to all twelve to reach the win screen.
 
 ## Run it
+
+Requires Node 22 or newer. No install, no build step, no network requests.
 
 ```sh
 node serve.ts
 ```
 
-Then open <http://localhost:8080> in a desktop browser. It is plain static files (ES modules plus a
-vendored three.js), so any static file server for `game/` works too.
+Then open [http://localhost:8080](http://localhost:8080) in a desktop browser.
 
 ## Controls
 
 | Input | Action |
 | --- | --- |
-| `W` `A` `S` `D` | Walk (steps over one-block lips) |
-| Mouse | Look (click the canvas to lock the pointer) |
-| `Space` | Jump, away from whatever surface you stand on |
-| Left click | Mine the block under the crosshair |
+| `W` `A` `S` `D` | Walk |
+| Mouse | Look (click to capture the pointer) |
+| `Space` | Jump |
+| Left click | Mine the aimed block |
 | Right click | Place the selected block |
-| `1`–`6` / wheel | Choose a block |
-| `G` or `F` | Flip gravity |
+| `1`–`6` | Choose a block (Verdant Sod, Hush Slate, Cinderbrick, Prismglass, Voidwood, Chalkrock) |
+| `G` | Flip gravity (also happens on a flip pad) |
 | `R` | Restart the run |
 
-## Links
+## About the entry
 
-- Built for the [make.fun Make Minecraft (with a twist!) bounty](https://make.fun).
-- Referral code: **h4qpnq0g**
+- `game/` — the playable game: `index.html` and ES modules, with three.js vendored under `game/vendor/`.
+- `screenshots/` — four unedited renders of the game; the first is the cover.
+- `shots.json` — the `?shot=` scene and seed each screenshot came from.
+- `main.ts` — the hand-in program: copies `game/` and `screenshots/` into the output directory and writes `dossier.json` there.
+- `serve.ts` — a tiny static server for local play.
 
-Screenshots live in `screenshots/` (the first is the cover) and `shots.json` records the scene each
-one was taken from; `node main.ts` with `MAKEFUN_OUTPUT_DIR=out` builds `out/dossier.json`.
+Built for [make.fun](https://make.fun) — the Make Minecraft (with a twist!) bounty.
+
+Referral code: **h4qpnq0g**

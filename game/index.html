@@ -25,6 +25,20 @@
     -webkit-font-smoothing: antialiased;
   }
   #stage { position: fixed; inset: 0; }
+  .noscript-note {
+    position: fixed;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    margin: 0;
+    padding: 2em;
+    text-align: center;
+    font-size: 16px;
+    line-height: 1.6;
+    color: var(--paper);
+    background: #120c22;
+    z-index: 10;
+  }
   #view { display: block; width: 100%; height: 100%; touch-action: none; }
   body.playing #view { cursor: crosshair; }
 
@@ -338,6 +352,9 @@
 </style>
 </head>
 <body>
+<noscript>
+  <p class="noscript-note">Flipstone runs on JavaScript and WebGL. Turn JavaScript on, then reload to fall up onto the sky island.</p>
+</noscript>
 <div id="stage">
   <canvas id="view" aria-label="Flipstone: a voxel sky island sandbox where gravity can flip"></canvas>
   <div id="hud">

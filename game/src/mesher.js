@@ -166,6 +166,9 @@ export class SectionMeshBuilder {
           const bucket = isGlass ? glass : solid;
           const jitter = 0.95 + hash2(x * 31 + y, z * 17 + id, 99) * 0.09;
 
+          // Claim room for every face this block could show in one check: reserving per visible
+          // face would re-test the bucket's capacity six times for a block that is mostly hidden.
+          bucket.reserve(24);
           const tileCol = def.tiles;
           for (let f = 0; f < 6; f += 1) {
             const face = FACES[f];
@@ -185,7 +188,6 @@ export class SectionMeshBuilder {
             const v0 = 1 - (((tile / TILES) | 0) + 1) * CELL + INSET;
             const span = CELL - INSET * 2;
             const ao = face.ao;
-            bucket.reserve(4);
             const base = bucket.vertices;
             for (let c = 0; c < 4; c += 1) {
               const corner = face.corners[c];

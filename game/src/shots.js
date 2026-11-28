@@ -110,6 +110,7 @@ export function stageShot(name, game) {
   }
 
   // Title: the ruin and the grove, a prismglass crown catching the low sun.
+  if (name !== 'title') console.warn(`stageShot: no scene named "${name}", showing the title instead`);
   state.mode = MODE_TITLE;
   const top = surfaceTop(world, 37, 42);
   player.setPosition(37.5, top + 0.02, 42.5);

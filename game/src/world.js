@@ -26,6 +26,12 @@ import { mulberry32, fbm2 } from './random.js';
 const sectionKey = (cx, cy, cz) => (cx & 3) | ((cz & 3) << 2) | ((cy & 7) << 4);
 const voxelIndex = (x, y, z) => (x & 15) | ((z & 15) << 4) | ((y & 15) << 8);
 
+// The lowland is the lower body of blocks and the sky island the upper one; the two never meet.
+// Naming the split lets a column scan start at the right end and stop short of the other island
+// instead of walking all 96 rows of the world every time.
+const LOWLAND_CEILING = 46;
+const SKY_SCAN_FROM = 40;
+
 export class World {
   constructor(seed = 7) {
     this.seed = seed | 0;
@@ -64,7 +70,7 @@ export class World {
   }
 
   /** The walkable lowland surface at a column, ignoring the island overhead. */
-  lowlandTopAt(x, z, ceiling = 46) {
+  lowlandTopAt(x, z, ceiling = LOWLAND_CEILING) {
     for (let y = ceiling; y >= 0; y -= 1) {
       if (this.isSolid(x, y, z)) return y;
     }
@@ -78,7 +84,7 @@ export class World {
     return -1;
   }
 
-  lowestAt(x, z, from = 40) {
+  lowestAt(x, z, from = SKY_SCAN_FROM) {
     for (let y = from; y < WORLD_Y; y += 1) {
       if (this.isSolid(x, y, z)) return y;
     }
@@ -216,7 +222,7 @@ export class World {
       [28, 37],
     ];
     for (const [gx, gz] of grove) {
-      const base = this.lowestAt(gx, gz, 40);
+      const base = this.lowestAt(gx, gz);
       if (base < 0) continue;
       const height = 3 + Math.floor(rand() * 2);
       for (let i = 1; i <= height; i += 1) this.setBlock(gx, base - i, gz, VOIDWOOD);
@@ -232,7 +238,7 @@ export class World {
     for (let i = 0; i < 12; i += 1) {
       const x = 19 + Math.floor(rand() * 27);
       const z = 21 + Math.floor(rand() * 23);
-      const base = this.lowestAt(x, z, 40);
+      const base = this.lowestAt(x, z);
       if (base < 0) continue;
       this.setBlock(x, base - 1, z, CHALK);
       if (rand() > 0.6) this.setBlock(x, base - 2, z, CHALK);
@@ -241,7 +247,7 @@ export class World {
 
   addPad(x, z, onCeiling) {
     if (onCeiling) {
-      const base = this.lowestAt(x, z, 40);
+      const base = this.lowestAt(x, z);
       if (base < 0) return;
       this.setBlock(x, base, z, PAD);
       this.setBlock(x, base - 1, z, AIR);
@@ -260,7 +266,7 @@ export class World {
     // six hanging under the sky island. Extra candidates make sure all twelve find ground.
     const add = (x, z, sky) => {
       if (this.stones.length >= TOTAL_SUNSTONES) return false;
-      const edge = sky ? this.lowestAt(x, z, 40) : this.lowlandTopAt(x, z);
+      const edge = sky ? this.lowestAt(x, z) : this.lowlandTopAt(x, z);
       if (edge < 0) return false;
       this.stones.push({
         x: x + 0.5,

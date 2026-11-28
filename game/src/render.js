@@ -7,6 +7,7 @@
 
 import { CHUNK, WORLD_X, WORLD_Y, WORLD_Z, EYE_HEIGHT } from './config.js';
 import { SectionMeshBuilder, createAtlasCanvas } from './mesher.js';
+import { mulberry32 } from './random.js';
 import { MODE_PLAY } from './game.js';
 
 export const MATERIAL_NAMES = {
@@ -99,11 +100,9 @@ function buildSkyDome() {
 function buildStars() {
   const count = 260;
   const positions = new Float32Array(count * 3);
-  let seed = 20261128;
-  const rand = () => {
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    return seed / 4294967296;
-  };
+  // The same seeded generator the islands use, so the star field is identical on every load
+  // without render.js carrying a second random number generator of its own.
+  const rand = mulberry32(20261128);
   for (let i = 0; i < count; i += 1) {
     const angle = rand() * Math.PI * 2;
     const height = -0.15 - rand() * 0.85;
