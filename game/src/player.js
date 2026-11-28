@@ -1,141 +1,228 @@
-// The walking body: a box that falls whichever way gravity points, steps over one-block lips and
-// stops against blocks on all six sides. Reversing gravity reverses every one of those rules.
+// The walker: a box that falls along whichever way gravity currently pulls, collides with the
+// voxel grid on each axis, steps over a one-block lip, and jumps away from the surface it
+// stands on. `gravity` is signed: positive pulls toward -y (the lowland), negative toward +y
+// (the sky island's underside), so "grounded" is exactly `velocity.y * gravity < 0`.
 
-import { BODY, PHYSICS } from './config.js';
+import {
+  GRAVITY,
+  PLAYER_HALF,
+  PLAYER_HEIGHT,
+  STEP_HEIGHT,
+  JUMP_SPEED,
+  WALK_SPEED,
+  GROUND_ACCEL,
+  AIR_ACCEL,
+  EYE_HEIGHT,
+} from './config.js';
 
-const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const EPS = 1e-4;
+const MAX_SUBSTEP = 0.2;
+const MAX_SPEED = 44;
 
-export class Player {
-  constructor(world) {
-    this.pos = { x: 0, y: 0, z: 0 };
-    this.vel = { x: 0, y: 0, z: 0 };
-    this.yaw = 0;
-    this.pitch = 0;
-    this.gravity = 1; // +1 falls down, -1 falls up
-    this.onGround = false;
-    this.respawn(world.spawn, 1, 0);
-  }
+const approach = (value, target, maxDelta) => {
+  const delta = target - value;
+  if (Math.abs(delta) <= maxDelta) return target;
+  return value + Math.sign(delta) * maxDelta;
+};
 
-  respawn(spawn, gravity = 1, yaw = 0) {
-    this.pos.x = spawn.x;
-    this.pos.y = spawn.y;
-    this.pos.z = spawn.z;
-    this.vel.x = this.vel.y = this.vel.z = 0;
-    this.gravity = gravity;
-    this.yaw = yaw;
-    this.pitch = gravity > 0 ? -0.1 : 0.1;
-    this.onGround = false;
-    this.walked = 0;
-  }
+export function createPlayer(world) {
+  const p = {
+    x: 32.5,
+    y: 40,
+    z: 32.5,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    gravity: GRAVITY,
+    grounded: false,
+    yaw: 0,
+    pitch: 0,
+  };
 
-  eyePosition() {
-    return { x: this.pos.x, y: this.pos.y + BODY.eye, z: this.pos.z };
-  }
-
-  /** The body's axis-aligned box, a hair inside its cells so touching blocks count as contact. */
-  collides(world) {
-    const half = BODY.width / 2;
-    const pad = 1e-3;
-    return world.solidInBox(
-      this.pos.x - half + pad,
-      this.pos.y + pad,
-      this.pos.z - half + pad,
-      this.pos.x + half - pad,
-      this.pos.y + BODY.height - pad,
-      this.pos.z + half - pad,
-    );
-  }
-
-  /** Whether a block at (bx, by, bz) would intersect the body (used before placing). */
-  overlapsBlock(bx, by, bz) {
-    const half = BODY.width / 2;
-    return (
-      this.pos.x + half > bx &&
-      this.pos.x - half < bx + 1 &&
-      this.pos.y + BODY.height > by &&
-      this.pos.y < by + 1 &&
-      this.pos.z + half > bz &&
-      this.pos.z - half < bz + 1
-    );
-  }
-
-  update(dt, world, move, jump) {
-    const step = clamp(dt, 0, 0.05);
-    const sin = Math.sin(this.yaw);
-    const cos = Math.cos(this.yaw);
-
-    // Camera-relative wish direction on the horizontal plane.
-    let wishX = -sin * move.forward + cos * move.right;
-    let wishZ = -cos * move.forward - sin * move.right;
-    const length = Math.hypot(wishX, wishZ);
-    if (length > 1e-4) {
-      wishX /= length;
-      wishZ /= length;
-    } else {
-      wishX = wishZ = 0;
-    }
-
-    const speed = move.sprint ? PHYSICS.sprint : PHYSICS.walk;
-    const accel = this.onGround ? PHYSICS.accel : PHYSICS.airAccel;
-    const blend = 1 - Math.exp(-accel * step);
-    this.vel.x += (wishX * speed - this.vel.x) * blend;
-    this.vel.z += (wishZ * speed - this.vel.z) * blend;
-
-    if (jump && this.onGround) {
-      this.vel.y = -this.gravity * PHYSICS.jump;
-      this.onGround = false;
-    }
-
-    this.vel.y -= this.gravity * PHYSICS.gravity * step;
-    this.vel.y = clamp(this.vel.y, -PHYSICS.maxFall, PHYSICS.maxFall);
-
-    const movedX = this.moveAxis(world, 'x', this.vel.x * step);
-    if (!movedX) this.vel.x = 0;
-    const movedZ = this.moveAxis(world, 'z', this.vel.z * step);
-    if (!movedZ) this.vel.z = 0;
-
-    this.onGround = false;
-    const beforeY = this.pos.y;
-    this.pos.y += this.vel.y * step;
-    if (this.collides(world)) {
-      this.pos.y = beforeY;
-      // Pressed into a surface: falling down under normal gravity, or up under reversed gravity.
-      if (this.vel.y * this.gravity < 0) this.onGround = true;
-      this.vel.y = 0;
-    }
-
-    this.walked += Math.hypot(this.vel.x, this.vel.z) * step;
-    this.pitch = clamp(this.pitch, -Math.PI / 2 + 0.02, Math.PI / 2 - 0.02);
-  }
-
-  moveAxis(world, axis, delta) {
-    if (delta === 0) return true;
-    this.pos[axis] += delta;
-    if (!this.collides(world)) return true;
-
-    // A one-block lip is stepped over rather than stopped by, but only while grounded.
-    if (this.onGround) {
-      const startY = this.pos.y;
-      this.pos.y += PHYSICS.stepUp;
-      if (!this.collides(world)) return true;
-      this.pos.y = startY;
-    }
-
-    this.pos[axis] -= delta;
-    return false;
-  }
-
-  /** Whether the body is standing on a block (or ceiling) at this moment. */
-  isGrounded(world) {
-    const half = BODY.width / 2;
-    const probeY = this.gravity > 0 ? this.pos.y - 0.06 : this.pos.y + BODY.height + 0.06;
-    for (let dz = -1; dz <= 1; dz++) {
-      for (let dx = -1; dx <= 1; dx++) {
-        const x = this.pos.x + dx * (half - 0.05);
-        const z = this.pos.z + dz * (half - 0.05);
-        if (world.solid(Math.floor(x), Math.floor(probeY), Math.floor(z))) return true;
+  /** Whether the player's box at (x, y, z) overlaps any solid block. */
+  function blocked(x, y, z) {
+    const minX = Math.floor(x - PLAYER_HALF + EPS);
+    const maxX = Math.floor(x + PLAYER_HALF - EPS);
+    const minY = Math.floor(y + EPS);
+    const maxY = Math.floor(y + PLAYER_HEIGHT - EPS);
+    const minZ = Math.floor(z - PLAYER_HALF + EPS);
+    const maxZ = Math.floor(z + PLAYER_HALF - EPS);
+    for (let cy = minY; cy <= maxY; cy += 1) {
+      for (let cz = minZ; cz <= maxZ; cz += 1) {
+        for (let cx = minX; cx <= maxX; cx += 1) {
+          if (world.isSolid(cx, cy, cz)) return true;
+        }
       }
     }
     return false;
   }
+
+  /** Whether the box is pressed against a surface in the direction gravity pulls. */
+  function supported() {
+    const pull = -Math.sign(p.gravity || 1);
+    return blocked(p.x, p.y + pull * 0.02, p.z);
+  }
+
+  function setPosition(x, y, z) {
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    p.vx = 0;
+    p.vy = 0;
+    p.vz = 0;
+    p.grounded = false;
+  }
+
+  /** Put the walker back at a spawn point with gravity pulling down again. */
+  function respawnAt(spawn) {
+    setPosition(spawn.x, spawn.y, spawn.z);
+    p.gravity = GRAVITY;
+  }
+
+  /** Slide along one horizontal axis, lifting over a lip when the ground allows it. */
+  function moveHorizontal(dt) {
+    const away = Math.sign(p.gravity || 1); // +1 with normal gravity: a step lifts the box
+    const dx = p.vx * dt;
+    if (dx !== 0) {
+      if (!blocked(p.x + dx, p.y, p.z)) p.x += dx;
+      else {
+        const lift = p.y + away * STEP_HEIGHT;
+        if (p.grounded && !blocked(p.x, lift, p.z) && !blocked(p.x + dx, lift, p.z)) {
+          p.y = lift;
+          p.x += dx;
+        } else {
+          p.vx = 0;
+        }
+      }
+    }
+    const dz = p.vz * dt;
+    if (dz !== 0) {
+      if (!blocked(p.x, p.y, p.z + dz)) p.z += dz;
+      else {
+        const lift = p.y + away * STEP_HEIGHT;
+        if (p.grounded && !blocked(p.x, lift, p.z) && !blocked(p.x, lift, p.z + dz)) {
+          p.y = lift;
+          p.z += dz;
+        } else {
+          p.vz = 0;
+        }
+      }
+    }
+  }
+
+  function moveVertical(dt) {
+    const dy = p.vy * dt;
+    if (dy === 0) {
+      if (p.grounded) p.grounded = supported();
+      return;
+    }
+    const nextY = p.y + dy;
+    if (!blocked(p.x, nextY, p.z)) {
+      p.y = nextY;
+      p.grounded = false;
+      return;
+    }
+    const landing = p.vy * p.gravity < 0; // moving the way gravity pulls: this is a surface
+    if (landing) {
+      p.y = p.vy > 0
+        ? Math.floor(nextY + PLAYER_HEIGHT) - PLAYER_HEIGHT - 1e-3
+        : Math.floor(nextY) + 1;
+      p.grounded = true;
+    } else {
+      p.grounded = false; // struck the far side of a block: no ground here
+    }
+    p.vy = 0;
+    if (blocked(p.x, p.y, p.z)) p.y = nextY - dy;
+  }
+
+  /**
+   * Advance one frame. `controls` carries a walk direction (forward/right in -1..1) and whether
+   * jump is held. Gravity's sign decides which way the walker falls, steps and jumps.
+   */
+  function update(dt, controls) {
+    if (controls.flipped) {
+      p.vy = 0;
+      p.grounded = false;
+    }
+    const sin = Math.sin(p.yaw);
+    const cos = Math.cos(p.yaw);
+    let ix = -sin * controls.forward + cos * controls.right;
+    let iz = -cos * controls.forward - sin * controls.right;
+    const length = Math.hypot(ix, iz);
+    if (length > 1) {
+      ix /= length;
+      iz /= length;
+    }
+    const accel = (p.grounded ? GROUND_ACCEL : AIR_ACCEL) * dt;
+    p.vx = approach(p.vx, ix * WALK_SPEED, accel);
+    p.vz = approach(p.vz, iz * WALK_SPEED, accel);
+
+    if (controls.jump && p.grounded) {
+      p.vy = Math.sign(p.gravity || 1) * JUMP_SPEED; // away from the standing surface
+      p.grounded = false;
+    }
+    p.vy -= p.gravity * dt;
+    if (p.vy > MAX_SPEED) p.vy = MAX_SPEED;
+    if (p.vy < -MAX_SPEED) p.vy = -MAX_SPEED;
+
+    const distance = Math.max(Math.abs(p.vx), Math.abs(p.vy), Math.abs(p.vz)) * dt;
+    const steps = Math.min(10, Math.max(1, Math.ceil(distance / MAX_SUBSTEP)));
+    const slice = dt / steps;
+    for (let i = 0; i < steps; i += 1) {
+      moveHorizontal(slice);
+      moveVertical(slice);
+    }
+    if (blocked(p.x, p.y, p.z)) {
+      // Never leave the walker wedged inside a block: ease it back out along gravity.
+      p.y -= Math.sign(p.gravity || 1) * 0.05;
+    }
+  }
+
+  /** Whether a whole cell overlaps the player's box (no placing a block inside yourself). */
+  function overlapsCell(cx, cy, cz) {
+    return (
+      cx + 1 > p.x - PLAYER_HALF &&
+      cx < p.x + PLAYER_HALF &&
+      cy + 1 > p.y &&
+      cy < p.y + PLAYER_HEIGHT &&
+      cz + 1 > p.z - PLAYER_HALF &&
+      cz < p.z + PLAYER_HALF
+    );
+  }
+
+  /** The point the camera looks from. */
+  function eye(out) {
+    out.x = p.x;
+    out.y = p.y + EYE_HEIGHT;
+    out.z = p.z;
+    return out;
+  }
+
+  /** The unit vector the camera looks along, from yaw and pitch. */
+  function lookDirection(out) {
+    const cosPitch = Math.cos(p.pitch);
+    out.x = -Math.sin(p.yaw) * cosPitch;
+    out.y = Math.sin(p.pitch);
+    out.z = -Math.cos(p.yaw) * cosPitch;
+    return out;
+  }
+
+  /** The middle of the body, where sunstones are picked up. */
+  function center(out) {
+    out.x = p.x;
+    out.y = p.y + PLAYER_HEIGHT * 0.5;
+    out.z = p.z;
+    return out;
+  }
+
+  p.blocked = blocked;
+  p.supported = supported;
+  p.setPosition = setPosition;
+  p.respawnAt = respawnAt;
+  p.update = update;
+  p.overlapsCell = overlapsCell;
+  p.eye = eye;
+  p.lookDirection = lookDirection;
+  p.center = center;
+  return p;
 }

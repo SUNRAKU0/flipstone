@@ -1,297 +1,353 @@
-// The voxel world: a green lowland with a mirrored sky island hanging above it, plus the sunstone
-// and flip-pad spots the rest of the game reads. All generation is seeded, so a seed is a place.
+// The two islands of Flipstone: a green lowland floating in the sky and, far above it,
+// a second island hanging upside down. This module owns the voxel data (16^3 sections),
+// the island generator, the flip pads and the twelve sunstone spots. It holds plain
+// numbers, so the player, the mesher and the renderer can all share it.
 
-import { BLOCK, ISLANDS, WORLD } from './config.js';
-import { fbm2, mulberry32, noise2 } from './random.js';
+import {
+  AIR,
+  TOTAL_SUNSTONES,
+  SOD,
+  SLATE,
+  CINDER,
+  PRISM,
+  VOIDWOOD,
+  CHALK,
+  PAD,
+  CHUNK,
+  WORLD_X,
+  WORLD_Y,
+  WORLD_Z,
+} from './config.js';
+import { mulberry32, fbm2 } from './random.js';
 
-const { X: WX, Y: WY, Z: WZ } = WORLD;
+// Sections are looked up once per block face while meshing, so their key is a number: cx and cz
+// take two bits, cy three, which covers this world's 4 x 6 x 4 sections with room to spare. A
+// string key would allocate on every lookup and hand the collector megabytes of garbage.
+const sectionKey = (cx, cy, cz) => (cx & 3) | ((cz & 3) << 2) | ((cy & 7) << 4);
+const voxelIndex = (x, y, z) => (x & 15) | ((z & 15) << 4) | ((y & 15) << 8);
 
 export class World {
-  constructor(seed = 1) {
+  constructor(seed = 7) {
     this.seed = seed | 0;
-    this.data = new Uint8Array(WX * WY * WZ);
+    this.sections = new Map();
     this.pads = [];
-    this.sunstones = [];
-    this.spawn = { x: 40.5, y: 30, z: 40.5 };
-    this.generate();
+    this.stones = [];
+    this.spawn = { x: 32.5, y: 30, z: 32.5 };
   }
 
-  // ---------------------------------------------------------------- storage
-  index(x, y, z) {
-    return (y * WZ + z) * WX + x;
+  getBlock(x, y, z) {
+    if (x < 0 || y < 0 || z < 0 || x >= WORLD_X || y >= WORLD_Y || z >= WORLD_Z) return AIR;
+    const section = this.sections.get(sectionKey(x >> 4, y >> 4, z >> 4));
+    if (!section) return AIR;
+    return section[voxelIndex(x, y, z)];
   }
 
-  inside(x, y, z) {
-    return x >= 0 && y >= 0 && z >= 0 && x < WX && y < WY && z < WZ;
-  }
-
-  get(x, y, z) {
-    if (!this.inside(x, y, z)) return BLOCK.AIR;
-    return this.data[this.index(x, y, z)];
-  }
-
-  set(x, y, z, id) {
-    if (!this.inside(x, y, z)) return;
-    this.data[this.index(x, y, z)] = id;
-  }
-
-  solid(x, y, z) {
-    return this.get(x, y, z) !== BLOCK.AIR;
-  }
-
-  /** Any solid block inside an axis-aligned box of block space. */
-  solidInBox(minX, minY, minZ, maxX, maxY, maxZ) {
-    const x0 = Math.floor(minX), x1 = Math.floor(maxX);
-    const y0 = Math.floor(minY), y1 = Math.floor(maxY);
-    const z0 = Math.floor(minZ), z1 = Math.floor(maxZ);
-    for (let y = y0; y <= y1; y++) {
-      for (let z = z0; z <= z1; z++) {
-        for (let x = x0; x <= x1; x++) {
-          if (this.solid(x, y, z)) return true;
-        }
-      }
+  // Sets a block and returns the sections whose faces may have changed.
+  setBlock(x, y, z, id) {
+    if (x < 0 || y < 0 || z < 0 || x >= WORLD_X || y >= WORLD_Y || z >= WORLD_Z) return [];
+    const cx = x >> 4;
+    const cy = y >> 4;
+    const cz = z >> 4;
+    const key = sectionKey(cx, cy, cz);
+    let section = this.sections.get(key);
+    if (!section) {
+      if (id === AIR) return [];
+      section = new Uint8Array(CHUNK * CHUNK * CHUNK);
+      this.sections.set(key, section);
     }
-    return false;
+    section[voxelIndex(x, y, z)] = id;
+    return [{ cx, cy, cz }];
   }
 
-  // ---------------------------------------------------------------- the islands
+  isSolid(x, y, z) {
+    return this.getBlock(x, y, z) !== AIR;
+  }
+
+  /** The walkable lowland surface at a column, ignoring the island overhead. */
+  lowlandTopAt(x, z, ceiling = 46) {
+    for (let y = ceiling; y >= 0; y -= 1) {
+      if (this.isSolid(x, y, z)) return y;
+    }
+    return -1;
+  }
+
+  highestAt(x, z) {
+    for (let y = WORLD_Y - 1; y >= 0; y -= 1) {
+      if (this.isSolid(x, y, z)) return y;
+    }
+    return -1;
+  }
+
+  lowestAt(x, z, from = 40) {
+    for (let y = from; y < WORLD_Y; y += 1) {
+      if (this.isSolid(x, y, z)) return y;
+    }
+    return -1;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Generation
+  // ---------------------------------------------------------------------------
+
   generate() {
-    this.carveLowland();
-    this.carveSkyIsland();
-    this.carveSkyRocks();
-    this.plantGroves();
-    this.raiseWatchtower();
-    this.placePads();
-    this.scatterSunstones();
-    this.spawn = this.spawnOnLowland();
-  }
+    this.sections.clear();
+    this.pads = [];
+    this.stones = [];
+    const rand = mulberry32(this.seed);
+    const seed = this.seed;
 
-  /** A domed, wobbling island of sod over slate, floating with nothing beneath it. */
-  carveLowland() {
-    const { x: cx, z: cz, radius, top: baseTop } = ISLANDS.lowland;
-    for (let z = 1; z < WZ - 1; z++) {
-      for (let x = 1; x < WX - 1; x++) {
-        const dx = x - cx;
-        const dz = z - cz;
-        const r = Math.sqrt(dx * dx + dz * dz) / radius;
-        const wobble = (fbm2(x * 0.11, z * 0.11, this.seed) - 0.5) * 0.26;
-        const edge = r + wobble;
-        if (edge >= 1) continue;
-        const dome = (1 - edge * edge) * 5.2;
-        const bumps = (noise2(x * 0.17 + 40, z * 0.17 + 12, this.seed + 5) - 0.45) * 3.4;
-        const surface = Math.floor(baseTop + dome + bumps);
-        const thickness = 2 + Math.floor((1 - edge) * 7 + noise2(x * 0.3, z * 0.3, this.seed + 21) * 2);
-        for (let y = surface; y > surface - thickness && y > 0; y--) {
-          const id = y === surface ? BLOCK.SOD : y > surface - 2 ? BLOCK.SOD : BLOCK.SLATE;
-          this.data[this.index(x, y, z)] = id;
+    // --- The lowland: a soft green plate with a tapering rock underside. ---
+    for (let x = 0; x < WORLD_X; x += 1) {
+      for (let z = 0; z < WORLD_Z; z += 1) {
+        const nx = (x - 31.5) / 19.5;
+        const nz = (z - 31.5) / 17.5;
+        const wobble = (fbm2(x * 0.13 + 11, z * 0.13 + 4, seed) - 0.5) * 0.26;
+        const edge = nx * nx + nz * nz + wobble;
+        if (edge > 1) continue;
+        const rise = fbm2(x * 0.075 + 3, z * 0.075 + 9, seed + 17) * 3.4;
+        const top = 21 + Math.round(rise);
+        const depth = 4 + Math.round(8 * (1 - edge)) + Math.round(fbm2(x * 0.2, z * 0.2, seed + 5) * 2);
+        for (let y = top - depth; y <= top; y += 1) {
+          let id = SLATE;
+          if (y === top) id = SOD;
+          else if (y < top - depth + 2) id = CHALK;
+          const vein = fbm2(x * 0.24 + y * 0.55, z * 0.24 + y * 0.2, seed + 41);
+          if (id === SLATE && vein > 0.74) id = CINDER;
+          const pocket = fbm2(x * 0.11 + 30, z * 0.11 + y * 0.7, seed + 66);
+          if (id === SLATE && pocket > 0.865) id = PRISM;
+          this.setBlock(x, y, z, id);
         }
-        // A rare seam of cinderbrick through the slate, so mining is a small gamble.
-        if (noise2(x * 0.42 + 3, z * 0.42 + 9, this.seed + 44) > 0.86) {
-          this.data[this.index(x, surface - 3, z)] = BLOCK.CINDER;
+        // A thin grass lip over the edge so the island reads as a shelf in the air.
+        if (edge > 0.9 && this.isSolid(x, top - 1, z)) this.setBlock(x, top, z, SOD);
+      }
+    }
+
+    // --- The sky island: the same idea mirrored, grass on its underside. ---
+    for (let x = 0; x < WORLD_X; x += 1) {
+      for (let z = 0; z < WORLD_Z; z += 1) {
+        const nx = (x - 31.5) / 15.5;
+        const nz = (z - 31.5) / 13.5;
+        const wobble = (fbm2(x * 0.16 + 21, z * 0.16 + 14, seed + 3) - 0.5) * 0.24;
+        const edge = nx * nx + nz * nz + wobble;
+        if (edge > 1) continue;
+        const base = 58 - Math.round(fbm2(x * 0.1 + 8, z * 0.1 + 2, seed + 23) * 2.4);
+        const thickness = 5 + Math.round(6 * (1 - edge)) + Math.round(fbm2(x * 0.19, z * 0.19, seed + 31) * 2);
+        for (let y = base; y <= base + thickness; y += 1) {
+          let id = SLATE;
+          if (y === base) id = SOD;
+          else if (y > base + thickness - 2) id = CHALK;
+          const vein = fbm2(x * 0.2 + y * 0.4, z * 0.2, seed + 71);
+          if (id === SLATE && vein > 0.78) id = CINDER;
+          this.setBlock(x, y, z, id);
         }
       }
     }
+
+    this.decorateLowland(rand);
+    this.decorateSky(rand);
+
+    // Pads sit flush in the walking surface of both islands.
+    this.addPad(32, 24, false);
+    this.addPad(24, 40, false);
+    this.addPad(32, 27, true);
+    this.addPad(39, 37, true);
+
+    this.spawn = { x: 32.5, y: this.lowlandTopAt(32, 33) + 1.01, z: 33.5 };
+    this.placeSunstones();
+    return this;
   }
 
-  /** The inverted island: a flat mossy underside to walk on, thickening upward into a lens. */
-  carveSkyIsland() {
-    const { x: cx, z: cz, radius, underside } = ISLANDS.sky;
-    for (let z = 1; z < WZ - 1; z++) {
-      for (let x = 1; x < WX - 1; x++) {
-        const dx = x - cx;
-        const dz = z - cz;
-        const r = Math.sqrt(dx * dx + dz * dz) / radius;
-        const wobble = (fbm2(x * 0.13 + 8, z * 0.13 + 3, this.seed + 77) - 0.5) * 0.2;
-        const edge = r + wobble;
-        if (edge >= 1) continue;
-        const bottom = Math.floor(underside + (noise2(x * 0.2, z * 0.2, this.seed + 9) - 0.5) * 1.6);
-        const thickness = 2 + Math.floor((1 - edge * edge) * 8);
-        for (let y = bottom; y < bottom + thickness; y++) {
-          let id = y === bottom ? BLOCK.SKYSOD : BLOCK.CHALK;
-          if (y > bottom + 1 && noise2(x * 0.36 + 11, z * 0.36 + 31, this.seed + 61) > 0.82) id = BLOCK.PRISM;
-          this.set(x, y, z, id);
-        }
+  decorateLowland(rand) {
+    // A cinderbrick ruin: two pillars and a lintel near the west shore.
+    const bx = 23;
+    const bz = 28;
+    const by = this.lowlandTopAt(bx, bz) + 1;
+    for (let i = 0; i < 4; i += 1) {
+      this.setBlock(bx, by + i, bz, CINDER);
+      this.setBlock(bx + 5, by + i, bz, CINDER);
+      if (i === 2) {
+        for (let k = 1; k < 5; k += 1) this.setBlock(bx + k, by + i, bz, CINDER);
       }
     }
-  }
+    this.setBlock(bx + 2, by + 3, bz, PRISM);
+    this.setBlock(bx + 3, by + 3, bz, PRISM);
 
-  /** Two small rocks adrift between the islands, each holding a sunstone. */
-  carveSkyRocks() {
-    const rocks = [
-      { x: 24, z: 54, y: 33, r: 3.2 },
-      { x: 58, z: 22, y: 36, r: 2.8 },
+    // A voidwood grove with prismglass crowns.
+    const grove = [
+      [26, 38],
+      [30, 43],
+      [38, 26],
     ];
-    for (const rock of rocks) {
-      for (let z = -5; z <= 5; z++) {
-        for (let x = -5; x <= 5; x++) {
-          for (let y = -3; y <= 3; y++) {
-            const d = Math.sqrt(x * x + z * z + y * y * 2.4);
-            if (d > rock.r) continue;
-            const id = y >= 0 ? BLOCK.CHALK : BLOCK.PRISM;
-            this.set(rock.x + x, rock.y + y, rock.z + z, id);
-          }
-        }
-      }
+    for (const [gx, gz] of grove) {
+      const gy = this.lowlandTopAt(gx, gz);
+      const height = 3 + Math.floor(rand() * 2);
+      for (let i = 1; i <= height; i += 1) this.setBlock(gx, gy + i, gz, VOIDWOOD);
+      const crown = gy + height + 1;
+      this.setBlock(gx, crown, gz, PRISM);
+      this.setBlock(gx + 1, crown, gz, PRISM);
+      this.setBlock(gx - 1, crown, gz, PRISM);
+      this.setBlock(gx, crown, gz + 1, PRISM);
+      this.setBlock(gx, crown, gz - 1, PRISM);
+      this.setBlock(gx, crown + 1, gz, PRISM);
     }
-    this.rocks = rocks;
+
+    // Chalk boulders and a small cinderbrick pedestal under one sunstone.
+    for (let i = 0; i < 7; i += 1) {
+      const x = 18 + Math.floor(rand() * 28);
+      const z = 18 + Math.floor(rand() * 28);
+      const y = this.lowlandTopAt(x, z);
+      if (y < 0) continue;
+      this.setBlock(x, y + 1, z, CHALK);
+      if (rand() > 0.5) this.setBlock(x + 1, y + 1, z, CHALK);
+    }
+    const px = 34;
+    const pz = 30;
+    const py = this.lowlandTopAt(px, pz);
+    this.setBlock(px, py + 1, pz, CINDER);
+    this.setBlock(px, py + 2, pz, CINDER);
+    this.setBlock(px, py + 3, pz, CHALK);
   }
 
-  /** A few voidwood trees with sod canopies: original, blocky, and climbable. */
-  plantGroves() {
-    const groves = [
-      { x: 31, z: 34, h: 4 },
-      { x: 49, z: 46, h: 5 },
-      { x: 34, z: 48, h: 3 },
-      { x: 47, z: 30, h: 4 },
-      { x: 26, z: 44, h: 3 },
+  decorateSky(rand) {
+    // Trees grow downward here, crowns hanging toward the lowland.
+    const grove = [
+      [25, 30],
+      [36, 25],
+      [28, 37],
     ];
-    for (const tree of groves) {
-      const ground = this.findLowlandTop(tree.x, tree.z);
-      if (ground < 0) continue;
-      for (let i = 1; i <= tree.h; i++) this.set(tree.x, ground + i, tree.z, BLOCK.VOIDWOOD);
-      const crown = ground + tree.h;
-      for (let dz = -2; dz <= 2; dz++) {
-        for (let dx = -2; dx <= 2; dx++) {
-          const ring = Math.abs(dx) + Math.abs(dz);
-          if (ring > 2 || (ring === 2 && (dx === 0 || dz === 0))) continue;
-          this.set(tree.x + dx, crown, tree.z + dz, BLOCK.SOD);
-          if (ring <= 1) this.set(tree.x + dx, crown + 1, tree.z + dz, BLOCK.SOD);
-        }
+    for (const [gx, gz] of grove) {
+      const base = this.lowestAt(gx, gz, 40);
+      if (base < 0) continue;
+      const height = 3 + Math.floor(rand() * 2);
+      for (let i = 1; i <= height; i += 1) this.setBlock(gx, base - i, gz, VOIDWOOD);
+      const crown = base - height - 1;
+      this.setBlock(gx, crown, gz, PRISM);
+      this.setBlock(gx + 1, crown, gz, PRISM);
+      this.setBlock(gx - 1, crown, gz, PRISM);
+      this.setBlock(gx, crown, gz + 1, PRISM);
+      this.setBlock(gx, crown, gz - 1, PRISM);
+      this.setBlock(gx, crown - 1, gz, PRISM);
+    }
+    // Hanging chalk stalactites around the rim.
+    for (let i = 0; i < 12; i += 1) {
+      const x = 19 + Math.floor(rand() * 27);
+      const z = 21 + Math.floor(rand() * 23);
+      const base = this.lowestAt(x, z, 40);
+      if (base < 0) continue;
+      this.setBlock(x, base - 1, z, CHALK);
+      if (rand() > 0.6) this.setBlock(x, base - 2, z, CHALK);
+    }
+  }
+
+  addPad(x, z, onCeiling) {
+    if (onCeiling) {
+      const base = this.lowestAt(x, z, 40);
+      if (base < 0) return;
+      this.setBlock(x, base, z, PAD);
+      this.setBlock(x, base - 1, z, AIR);
+      this.pads.push({ x, y: base, z, normal: { x: 0, y: -1, z: 0 } });
+    } else {
+      const top = this.lowlandTopAt(x, z);
+      if (top < 0) return;
+      this.setBlock(x, top, z, PAD);
+      for (let y = top + 1; y < top + 4; y += 1) this.setBlock(x, y, z, AIR);
+      this.pads.push({ x, y: top, z, normal: { x: 0, y: 1, z: 0 } });
+    }
+  }
+
+  placeSunstones() {
+    // Twelve stones: six on the lowland (one on the cinderbrick pedestal by the spawn) and
+    // six hanging under the sky island. Extra candidates make sure all twelve find ground.
+    const add = (x, z, sky) => {
+      if (this.stones.length >= TOTAL_SUNSTONES) return false;
+      const edge = sky ? this.lowestAt(x, z, 40) : this.lowlandTopAt(x, z);
+      if (edge < 0) return false;
+      this.stones.push({
+        x: x + 0.5,
+        y: sky ? edge - 1.55 : edge + 1.55,
+        z: z + 0.5,
+        taken: false,
+        phase: sky ? x * 0.5 + z * 0.9 : x * 0.7 + z * 0.3,
+        sky,
+      });
+      return true;
+    };
+    const lowland = [
+      [20, 24],
+      [44, 20],
+      [47, 40],
+      [38, 46],
+      [24, 38],
+      [28, 15],
+      [36, 42],
+      [22, 30],
+      [42, 34],
+    ];
+    const sky = [
+      [20, 30],
+      [43, 31],
+      [37, 23],
+      [27, 42],
+      [39, 41],
+      [31, 36],
+      [45, 36],
+      [24, 25],
+    ];
+    add(34, 30, false);
+    for (const [x, z] of lowland) {
+      if (this.stones.length >= 6) break;
+      add(x, z, false);
+    }
+    for (const [x, z] of sky) add(x, z, true);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Voxel raycast for mining and placing
+  // ---------------------------------------------------------------------------
+
+  raycast(origin, direction, maxDistance) {
+    let x = Math.floor(origin.x);
+    let y = Math.floor(origin.y);
+    let z = Math.floor(origin.z);
+    const stepX = Math.sign(direction.x);
+    const stepY = Math.sign(direction.y);
+    const stepZ = Math.sign(direction.z);
+    const tDeltaX = stepX === 0 ? Infinity : Math.abs(1 / direction.x);
+    const tDeltaY = stepY === 0 ? Infinity : Math.abs(1 / direction.y);
+    const tDeltaZ = stepZ === 0 ? Infinity : Math.abs(1 / direction.z);
+    let tMaxX =
+      stepX === 0 ? Infinity : (stepX > 0 ? x + 1 - origin.x : origin.x - x) / Math.abs(direction.x);
+    let tMaxY =
+      stepY === 0 ? Infinity : (stepY > 0 ? y + 1 - origin.y : origin.y - y) / Math.abs(direction.y);
+    let tMaxZ =
+      stepZ === 0 ? Infinity : (stepZ > 0 ? z + 1 - origin.z : origin.z - z) / Math.abs(direction.z);
+    let normal = { x: 0, y: 0, z: 0 };
+    let t = 0;
+
+    if (this.isSolid(x, y, z)) {
+      return { x, y, z, id: this.getBlock(x, y, z), normal };
+    }
+    while (t <= maxDistance) {
+      if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+        x += stepX;
+        t = tMaxX;
+        tMaxX += tDeltaX;
+        normal = { x: -stepX, y: 0, z: 0 };
+      } else if (tMaxY <= tMaxZ) {
+        y += stepY;
+        t = tMaxY;
+        tMaxY += tDeltaY;
+        normal = { x: 0, y: -stepY, z: 0 };
+      } else {
+        z += stepZ;
+        t = tMaxZ;
+        tMaxZ += tDeltaZ;
+        normal = { x: 0, y: 0, z: -stepZ };
       }
-      this.set(tree.x, crown + 2, tree.z, BLOCK.SOD);
+      if (t > maxDistance) break;
+      const id = this.getBlock(x, y, z);
+      if (id !== AIR) return { x, y, z, id, normal };
     }
+    return null;
   }
-
-  /** A chalk plinth with cinderbrick pillars: a landmark you can see from either island. */
-  raiseWatchtower() {
-    const cx = 46, cz = 33;
-    const ground = this.findLowlandTop(cx, cz);
-    if (ground < 0) return;
-    for (let dz = -2; dz <= 2; dz++) {
-      for (let dx = -2; dx <= 2; dx++) {
-        this.set(cx + dx, ground + 1, cz + dz, BLOCK.CHALK);
-      }
-    }
-    for (const [px, pz] of [[-2, -2], [2, -2]]) {
-      for (let i = 2; i <= 5; i++) this.set(cx + px, ground + i, cz + pz, BLOCK.CINDER);
-      this.set(cx + px, ground + 6, cz + pz, BLOCK.PRISM);
-    }
-    for (let dx = -2; dx <= 2; dx++) this.set(cx + dx, ground + 6, cz - 2, BLOCK.CINDER);
-    this.tower = { x: cx, z: cz, y: ground + 1 };
-  }
-
-  findTop(x, z) {
-    for (let y = WY - 1; y >= 0; y--) {
-      if (this.solid(x, y, z)) return y;
-    }
-    return -1;
-  }
-
-  /** The lowland's surface: the highest solid block below the sky island's airspace. */
-  findLowlandTop(x, z) {
-    const ceiling = ISLANDS.sky.underside - 8;
-    for (let y = ceiling; y >= 0; y--) {
-      if (this.solid(x, y, z)) return y;
-    }
-    return -1;
-  }
-
-  /** Lowest solid block of the sky island's column, or -1. */
-  findSkyBottom(x, z) {
-    const top = this.findTop(x, z);
-    if (top < ISLANDS.sky.underside - 4) return -1;
-    for (let y = ISLANDS.sky.underside - 3; y <= top; y++) {
-      if (this.solid(x, y, z)) return y;
-    }
-    return -1;
-  }
-
-  // ---------------------------------------------------------------- play furniture
-  /** Flip pads sit on the lowland's grass and on the sky island's mossy ceiling. */
-  placePads() {
-    const lowlandSpots = [];
-    for (let z = 8; z < WZ - 8; z++) {
-      for (let x = 8; x < WX - 8; x++) {
-        const y = this.findLowlandTop(x, z);
-        if (y > 0 && y < ISLANDS.sky.underside - 10 && this.get(x, y, z) === BLOCK.SOD) {
-          lowlandSpots.push({ x, y: y + 1, z });
-        }
-      }
-    }
-    const skySpots = [];
-    for (let z = 8; z < WZ - 8; z++) {
-      for (let x = 8; x < WX - 8; x++) {
-        const bottom = this.findSkyBottom(x, z);
-        if (bottom > 0 && this.get(x, bottom, z) === BLOCK.SKYSOD) {
-          skySpots.push({ x, y: bottom - 1, z });
-        }
-      }
-    }
-    const rng = mulberry32(this.seed + 404);
-    const chosenLow = spread(lowlandSpots, 3, 12, rng);
-    const chosenSky = spread(skySpots, 3, 10, rng);
-    for (const spot of [...chosenLow, ...chosenSky]) {
-      this.set(spot.x, spot.y, spot.z, BLOCK.FLIP);
-      this.pads.push(spot);
-    }
-  }
-
-  /** Twelve sunstones: six across the lowland, six hanging under the sky island. */
-  scatterSunstones() {
-    const lowCandidates = [];
-    const skyCandidates = [];
-    const { x: scx, z: scz, radius: srad } = ISLANDS.sky;
-    for (let z = 4; z < WZ - 4; z++) {
-      for (let x = 4; x < WX - 4; x++) {
-        const y = this.findLowlandTop(x, z);
-        if (y > 0 && y < ISLANDS.sky.underside - 8 && this.get(x, y, z) === BLOCK.SOD) {
-          lowCandidates.push({ x: x + 0.5, y: y + 1.35, z: z + 0.5 });
-        }
-        const bottom = this.findSkyBottom(x, z);
-        if (bottom > 0) {
-          const r = Math.hypot(x - scx, z - scz) / srad;
-          if (r > 0.55 && this.get(x, bottom, z) === BLOCK.SKYSOD) {
-            skyCandidates.push({ x: x + 0.5, y: bottom - 1.0, z: z + 0.5 });
-          }
-        }
-      }
-    }
-    const rng = mulberry32(this.seed + 909);
-    const low = spread(lowCandidates, 6, 9, rng);
-    const sky = spread(skyCandidates, 6, 8, rng);
-    this.sunstones = [...low, ...sky].map((spot, i) => ({ ...spot, index: i, taken: false }));
-  }
-
-  spawnOnLowland() {
-    const x = 40, z = 40;
-    const top = Math.max(this.findLowlandTop(x, z), ISLANDS.lowland.top);
-    return { x: x + 0.5, y: top + 1.05, z: z + 0.5 };
-  }
-}
-
-/** Greedy, spread-out pick: shuffle candidates, take ones far enough from those already taken. */
-function spread(candidates, count, minDistance, rng) {
-  const pool = candidates.slice();
-  for (let i = pool.length - 1; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    const tmp = pool[i];
-    pool[i] = pool[j];
-    pool[j] = tmp;
-  }
-  const chosen = [];
-  for (let pass = 0; pass < 3 && chosen.length < count; pass++) {
-    const radius = minDistance / (1 + pass);
-    for (const spot of pool) {
-      if (chosen.length >= count) break;
-      let tooClose = false;
-      for (const other of chosen) {
-        if (Math.hypot(spot.x - other.x, spot.z - other.z) < radius) {
-          tooClose = true;
-          break;
-        }
-      }
-      if (!tooClose) chosen.push(spot);
-    }
-  }
-  return chosen;
 }

@@ -1,337 +1,289 @@
-// Flipstone, assembled: the run's state (title, playing, won, lost), the per-frame loop, mining and
-// placing, gravity flips, sunstone pickup, losing a life to the void and starting over.
+// The rules of a run. One World, one walker, twelve sunstones, three lives and the gravity
+// switch that makes the sky island's ceiling a floor. This module owns the state machine
+// (title, play, won, over), mining and placing, the flip pads, lives lost to the void, and the
+// events the presentation layer listens to.
 
 import {
-  BLOCK,
-  BLOCKS,
-  BODY,
+  AIR,
+  PAD,
   HOTBAR,
-  PHYSICS,
+  GRAVITY,
+  REACH,
+  EYE_HEIGHT,
+  PLAYER_HEIGHT,
+  FALL_LIMIT_LOW,
+  FALL_LIMIT_HIGH,
   START_LIVES,
-  SUNSTONE_TOTAL,
-  WORLD,
+  TOTAL_SUNSTONES,
+  WORLD_X,
+  WORLD_Y,
+  WORLD_Z,
+  CHUNK,
 } from './config.js';
-import { Bleeps } from './audio.js';
-import { Hud } from './hud.js';
-import { Input } from './input.js';
-import { Player } from './player.js';
-import { View } from './render.js';
 import { World } from './world.js';
-import { raycastVoxel } from './raycast.js';
+import { createPlayer } from './player.js';
 
-const formatTime = (seconds) => {
-  const total = Math.floor(seconds);
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
-};
+export const MODE_TITLE = 'title';
+export const MODE_PLAY = 'play';
+export const MODE_WON = 'won';
+export const MODE_OVER = 'over';
 
-export class Game {
-  constructor(canvas, seed = 7) {
-    this.seed = seed;
-    this.canvas = canvas;
-    this.world = new World(seed);
-    this.view = new View(canvas);
-    this.view.setWorld(this.world);
-    this.view.syncSunstones(this.world);
-    this.player = new Player(this.world);
-    this.hud = new Hud();
-    this.audio = new Bleeps();
-    this.input = new Input(canvas);
+const SPAWN_YAW = Math.PI * 0.25;
+const PICKUP_RADIUS = 1.5;
+const MESSAGE_TIME = 2.8;
 
-    this.state = 'title';
-    this.frozen = false;
-    this.selected = 0;
-    this.collected = 0;
-    this.lives = START_LIVES;
-    this.elapsed = 0;
-    this.flipCooldown = 0;
-    this.onPad = false;
-    this.stepTimer = 0;
-    this.ready = false;
+export function createGame(seed = 7) {
+  const world = new World(seed).generate();
+  const player = createPlayer(world);
+  const state = {
+    seed,
+    mode: MODE_TITLE,
+    sunstones: 0,
+    lives: START_LIVES,
+    selected: 0,
+    time: 0,
+    mined: 0,
+    placed: 0,
+    flips: 0,
+    message: '',
+    messageLeft: 0,
+    target: null,
+    gravityUp: false,
+    lastRemeshMs: 0,
+  };
 
-    this.hud.setSunstones(0, SUNSTONE_TOTAL);
-    this.hud.setLives(this.lives, START_LIVES);
-    this.hud.setGravity(false);
-    this.hud.showHud(false);
+  const listeners = new Map();
+  const on = (name, fn) => {
+    if (!listeners.has(name)) listeners.set(name, []);
+    listeners.get(name).push(fn);
+    return game;
+  };
+  const emit = (name, data) => {
+    const list = listeners.get(name);
+    if (list) for (const fn of list) fn(data);
+  };
 
-    this.wire();
-    window.addEventListener('resize', () => this.view.resize());
-
-    this.lastFrame = performance.now();
-    this.loop = this.loop.bind(this);
-    requestAnimationFrame(this.loop);
+  function message(text) {
+    state.message = text;
+    state.messageLeft = MESSAGE_TIME;
   }
 
-  // ---------------------------------------------------------------- wiring
-  wire() {
-    this.input.on('flip', () => this.tryFlip());
-    this.input.on('restart', () => {
-      if (this.state === 'playing' || this.state === 'won' || this.state === 'lost') this.restart();
-    });
-    this.input.on('slot', (index) => {
-      this.selected = index;
-      this.hud.selectSlot(index);
-    });
-    this.input.on('pause', () => {
-      if (this.state === 'playing' && !this.frozen) this.pause();
-    });
-    this.input.on('resume', () => this.resume());
-
-    const unlock = () => this.audio.unlock();
-    window.addEventListener('keydown', unlock, { once: false });
-    window.addEventListener('mousedown', unlock, { once: false });
-
-    document.getElementById('start-button').addEventListener('click', () => this.start());
-    document.getElementById('win-button').addEventListener('click', () => this.restart());
-    document.getElementById('lose-button').addEventListener('click', () => this.restart());
-    this.canvas.addEventListener('click', () => {
-      if (this.state === 'title') this.start();
-      else if (this.state === 'paused') this.resume();
-    });
+  function placeAtSpawn() {
+    player.setPosition(world.spawn.x, world.spawn.y, world.spawn.z);
+    player.gravity = GRAVITY;
+    player.yaw = SPAWN_YAW;
+    player.pitch = -0.06;
+    state.target = null;
+    state.gravityUp = false;
   }
 
-  // ---------------------------------------------------------------- states
-  start() {
-    this.audio.unlock();
-    this.state = 'playing';
-    this.hud.showHud(true);
-    this.hud.showScreen(null);
-    this.input.lock();
-    if (!this.ready) {
-      this.ready = true;
-      this.hud.toast('Reach the twelve sunstones — G flips the world', 3200);
+  /** A fresh run in the same world, from the title screen or a restart. */
+  function restart() {
+    world.generate();
+    state.sunstones = 0;
+    state.lives = START_LIVES;
+    state.selected = 0;
+    state.time = 0;
+    state.mined = 0;
+    state.placed = 0;
+    state.flips = 0;
+    state.message = '';
+    state.messageLeft = 0;
+    state.mode = MODE_PLAY;
+    placeAtSpawn();
+    emit('reset');
+  }
+
+  function backToTitle() {
+    world.generate();
+    state.sunstones = 0;
+    state.lives = START_LIVES;
+    state.time = 0;
+    state.mined = 0;
+    state.placed = 0;
+    state.flips = 0;
+    state.mode = MODE_TITLE;
+    state.message = '';
+    state.messageLeft = 0;
+    placeAtSpawn();
+    emit('reset');
+  }
+
+  /** The sections a change at this cell can alter: its own, plus neighbours across a border. */
+  function sectionsFor(x, y, z) {
+    const cx = x >> 4;
+    const cy = y >> 4;
+    const cz = z >> 4;
+    const out = [{ cx, cy, cz }];
+    if ((x & 15) === 0 && cx > 0) out.push({ cx: cx - 1, cy, cz });
+    if ((x & 15) === 15 && cx + 1 < WORLD_X / CHUNK) out.push({ cx: cx + 1, cy, cz });
+    if ((y & 15) === 0 && cy > 0) out.push({ cx, cy: cy - 1, cz });
+    if ((y & 15) === 15 && cy + 1 < WORLD_Y / CHUNK) out.push({ cx, cy: cy + 1, cz });
+    if ((z & 15) === 0 && cz > 0) out.push({ cx, cy, cz: cz - 1 });
+    if ((z & 15) === 15 && cz + 1 < WORLD_Z / CHUNK) out.push({ cx, cy, cz: cz + 1 });
+    return out;
+  }
+
+  /** What block the crosshair is on, if any. */
+  function raycast() {
+    const origin = player.eye({});
+    const direction = player.lookDirection({});
+    return world.raycast(origin, direction, REACH);
+  }
+
+  function breakBlock(x, y, z) {
+    const id = world.getBlock(x, y, z);
+    if (id === AIR) return false;
+    world.setBlock(x, y, z, AIR);
+    state.mined += 1;
+    emit('edit', sectionsFor(x, y, z));
+    emit('mine', { x, y, z, id });
+    return true;
+  }
+
+  function putBlock(x, y, z, id) {
+    if (x < 0 || y < 0 || z < 0 || x >= WORLD_X || y >= WORLD_Y || z >= WORLD_Z) return false;
+    if (world.getBlock(x, y, z) !== AIR) return false;
+    if (player.overlapsCell(x, y, z)) {
+      message('No room to build there');
+      return false;
     }
+    world.setBlock(x, y, z, id);
+    state.placed += 1;
+    emit('edit', sectionsFor(x, y, z));
+    emit('place', { x, y, z, id });
+    return true;
   }
 
-  pause() {
-    this.state = 'paused';
-    this.hud.showScreen('paused');
-  }
-
-  resume() {
-    if (this.state === 'paused') {
-      this.state = 'playing';
-      this.hud.showScreen(null);
-      this.input.lock();
-    } else if (this.state === 'title') {
-      this.start();
+  function mine() {
+    if (state.mode !== MODE_PLAY) return false;
+    const hit = raycast();
+    if (!hit) return false;
+    if (hit.id === PAD) {
+      message('A flip pad cannot be mined');
+      return false;
     }
+    return breakBlock(hit.x, hit.y, hit.z);
   }
 
-  restart() {
-    this.world = new World(this.seed);
-    this.view.setWorld(this.world);
-    this.view.syncSunstones(this.world);
-    this.player = new Player(this.world);
-    this.collected = 0;
-    this.lives = START_LIVES;
-    this.elapsed = 0;
-    this.flipCooldown = 0;
-    this.onPad = false;
-    this.ready = true;
-    this.view.setGravity(1);
-    this.hud.setSunstones(0, SUNSTONE_TOTAL);
-    this.hud.setLives(this.lives, START_LIVES);
-    this.hud.setGravity(false);
-    this.hud.showHud(true);
-    this.hud.showScreen(null);
-    this.hud.toast('A fresh island. Twelve sunstones. Three lives.', 2400);
-    this.state = 'playing';
-    this.audio.unlock();
-    this.audio.flip(false);
-    this.input.lock();
-  }
-
-  win() {
-    this.state = 'won';
-    this.hud.showHud(false);
-    this.hud.showScreen('win');
-    document.getElementById('win-line').textContent =
-      `Twelve sunstones, both islands turned inside out, in ${formatTime(this.elapsed)}. The sky island hums.`;
-    this.audio.win();
-    if (document.pointerLockElement) document.exitPointerLock();
-  }
-
-  gameOver() {
-    this.state = 'lost';
-    this.hud.showHud(false);
-    this.hud.showScreen('gameover');
-    document.getElementById('lose-line').textContent =
-      `You gathered ${this.collected} of ${SUNSTONE_TOTAL} sunstones before the void took you.`;
-    if (document.pointerLockElement) document.exitPointerLock();
-  }
-
-  loseLife() {
-    this.lives -= 1;
-    this.hud.setLives(this.lives, START_LIVES);
-    this.hud.flash();
-    this.audio.hurt();
-    if (this.lives <= 0) {
-      this.gameOver();
-      return;
-    }
-    this.player.respawn(this.world.spawn, 1, this.player.yaw);
-    this.view.setGravity(1);
-    this.hud.setGravity(false);
-    this.hud.toast(`The void took you — ${this.lives} ${this.lives === 1 ? 'life' : 'lives'} left`, 2200);
-  }
-
-  // ---------------------------------------------------------------- gravity
-  tryFlip() {
-    if (this.state !== 'playing' || this.frozen || this.flipCooldown > 0) return;
-    this.player.gravity *= -1;
-    this.player.vel.y = 0;
-    this.flipCooldown = 0.55;
-    const upward = this.player.gravity < 0;
-    this.view.setGravity(this.player.gravity);
-    this.hud.setGravity(upward);
-    this.hud.toast(upward ? 'GRAVITY REVERSED — falling up' : 'GRAVITY RESTORED — falling down', 1900);
-    this.audio.flip(upward);
-    const eye = this.player.eyePosition();
-    this.view.burst(eye.x, eye.y, eye.z, upward ? 0xff6be0 : 0x6bffe0, 20, 5, -6);
-  }
-
-  // ---------------------------------------------------------------- per frame
-  loop(now) {
-    const dt = Math.min(0.05, (now - this.lastFrame) / 1000) || 0.016;
-    this.lastFrame = now;
-
-    if (!this.frozen) this.simulate(dt);
-    this.updateCamera();
-    this.view.update(dt, this.view.camera);
-    this.view.render();
-    requestAnimationFrame(this.loop);
-  }
-
-  simulate(dt) {
-    if (this.state !== 'playing') return;
-    this.elapsed += dt;
-    this.flipCooldown = Math.max(0, this.flipCooldown - dt);
-
-    const look = this.input.takeLook();
-    this.player.yaw -= look.dx;
-    this.player.pitch -= look.dy;
-
-    const move = this.input.move();
-    this.player.update(dt, this.world, move, move.jump);
-
-    // Footsteps: quiet, and only when actually moving on the ground.
-    if (this.player.onGround && Math.hypot(this.player.vel.x, this.player.vel.z) > 1.2) {
-      this.stepTimer -= dt;
-      if (this.stepTimer <= 0) {
-        this.audio.step();
-        this.stepTimer = 0.34;
-      }
-    }
-
-    this.checkPads();
-    this.checkSunstones();
-
-    if (this.player.pos.y < -7 || this.player.pos.y > WORLD.Y + 7) {
-      this.loseLife();
-      return;
-    }
-
-    this.updateTarget();
-    const clicks = this.input.takeClicks();
-    if (clicks.mine) this.mine();
-    if (clicks.place) this.place();
-  }
-
-  updateCamera() {
-    const camera = this.view.camera;
-    const eye = this.player.eyePosition();
-    camera.position.set(eye.x, eye.y, eye.z);
-    camera.rotation.set(this.player.pitch, this.player.yaw, 0);
-  }
-
-  aim() {
-    const eye = this.player.eyePosition();
-    const cosPitch = Math.cos(this.player.pitch);
-    const direction = {
-      x: -Math.sin(this.player.yaw) * cosPitch,
-      y: Math.sin(this.player.pitch),
-      z: -Math.cos(this.player.yaw) * cosPitch,
-    };
-    return { eye, direction };
-  }
-
-  updateTarget() {
-    const { eye, direction } = this.aim();
-    this.target = raycastVoxel(this.world, eye, direction, PHYSICS.reach);
-    this.view.showTarget(this.target);
-  }
-
-  mine() {
-    const hit = this.target;
-    if (!hit) return;
-    const id = this.world.get(hit.x, hit.y, hit.z);
-    if (id === BLOCK.AIR) return;
-    this.world.set(hit.x, hit.y, hit.z, BLOCK.AIR);
-    this.view.setWorld(this.world);
-    this.view.burst(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5, BLOCKS[id].faces[1], 12, 3.4, 2.6);
-    this.audio.mine(id);
-    this.target = null;
-    this.view.showTarget(null);
-  }
-
-  place() {
-    const hit = this.target;
-    if (!hit) return;
+  function place() {
+    if (state.mode !== MODE_PLAY) return false;
+    const hit = raycast();
+    if (!hit) return false;
     const x = hit.x + hit.normal.x;
     const y = hit.y + hit.normal.y;
     const z = hit.z + hit.normal.z;
-    if (!this.world.inside(x, y, z)) return;
-    if (this.world.solid(x, y, z)) return;
-    if (this.player.overlapsBlock(x, y, z)) return;
-    const id = HOTBAR[this.selected];
-    this.world.set(x, y, z, id);
-    this.view.setWorld(this.world);
-    this.view.burst(x + 0.5, y + 0.5, z + 0.5, BLOCKS[id].faces[1], 8, 2.2, 1.8);
-    this.audio.place(id);
+    return putBlock(x, y, z, HOTBAR[state.selected]);
   }
 
-  /** Pads flip gravity when first stepped on, and re-arm once the player walks away. */
-  checkPads() {
-    let touching = false;
-    for (const pad of this.world.pads) {
-      if (this.world.get(pad.x, pad.y, pad.z) !== BLOCK.FLIP) continue;
-      const dx = this.player.pos.x - (pad.x + 0.5);
-      const dz = this.player.pos.z - (pad.z + 0.5);
-      if (Math.hypot(dx, dz) > 0.78) continue;
-      const feet = this.player.pos.y;
-      const head = this.player.pos.y + BODY.height;
-      const below = this.player.gravity > 0 && Math.abs(feet - (pad.y + 1)) < 0.4;
-      const above = this.player.gravity < 0 && Math.abs(head - pad.y) < 0.4;
-      if (below || above) touching = true;
-    }
-    if (touching && !this.onPad && this.flipCooldown <= 0) this.tryFlip();
-    this.onPad = touching;
+  /** Turn gravity over: everything the walker knew about up and down is now reversed. */
+  function flipGravity() {
+    if (state.mode !== MODE_PLAY) return;
+    player.gravity *= -1;
+    player.vy = 0;
+    player.grounded = false;
+    state.flips += 1;
+    state.gravityUp = player.gravity < 0;
+    emit('flip', player.gravity > 0 ? 'down' : 'up');
+    message(player.gravity > 0 ? 'Gravity pulls down again' : 'Gravity pulls up: the ceiling is a floor');
   }
 
-  checkSunstones() {
-    const half = BODY.width / 2;
-    const bodyMinY = this.player.pos.y;
-    const bodyMaxY = this.player.pos.y + BODY.height;
-    for (const stone of this.world.sunstones) {
-      if (stone.taken) continue;
-      const nx = Math.max(this.player.pos.x - half, Math.min(stone.x, this.player.pos.x + half));
-      const ny = Math.max(bodyMinY, Math.min(stone.y, bodyMaxY));
-      const nz = Math.max(this.player.pos.z - half, Math.min(stone.z, this.player.pos.z + half));
-      const distance = Math.hypot(stone.x - nx, stone.y - ny, stone.z - nz);
-      if (distance > 1.25) continue;
+  let padArmed = true;
 
-      stone.taken = true;
-      this.collected += 1;
-      this.hud.setSunstones(this.collected, SUNSTONE_TOTAL);
-      this.view.syncSunstones(this.world);
-      this.view.burst(stone.x, stone.y, stone.z, 0xffd45c, 22, 4.2, 3.4);
-      this.audio.pickup(this.collected);
-      if (this.collected >= SUNSTONE_TOTAL) {
-        this.win();
-      } else {
-        this.hud.toast(`Sunstone ${this.collected} of ${SUNSTONE_TOTAL}`, 1500);
-      }
+  function checkPads() {
+    const pull = -Math.sign(player.gravity || 1);
+    const probeY = Math.floor(player.y + PLAYER_HEIGHT * 0.5 + pull * (PLAYER_HEIGHT * 0.5 + 0.35));
+    const probeX = Math.floor(player.x);
+    const probeZ = Math.floor(player.z);
+    if (world.getBlock(probeX, probeY, probeZ) !== PAD) {
+      padArmed = true;
       return;
     }
+    if (!padArmed) return;
+    padArmed = false;
+    flipGravity();
   }
+
+  function checkStones() {
+    const center = player.center({});
+    for (const stone of world.stones) {
+      if (stone.taken) continue;
+      const dx = stone.x - center.x;
+      const dy = stone.y - center.y;
+      const dz = stone.z - center.z;
+      if (Math.hypot(dx, dy, dz) > PICKUP_RADIUS) continue;
+      stone.taken = true;
+      state.sunstones += 1;
+      emit('collect', { stone, count: state.sunstones });
+      if (state.sunstones >= TOTAL_SUNSTONES) {
+        state.mode = MODE_WON;
+        state.target = null;
+        emit('win');
+        return;
+      }
+      message(`Sunstone ${state.sunstones} of ${TOTAL_SUNSTONES}`);
+    }
+  }
+
+  function loseLife() {
+    state.lives -= 1;
+    if (state.lives <= 0) {
+      state.lives = 0;
+      state.mode = MODE_OVER;
+      state.target = null;
+      emit('over');
+      return;
+    }
+    player.respawnAt(world.spawn);
+    emit('life', { lives: state.lives });
+    message(`You fell into the void: ${state.lives} ${state.lives === 1 ? 'life' : 'lives'} left`);
+  }
+
+  function checkVoid() {
+    if (player.y < FALL_LIMIT_LOW || player.y > FALL_LIMIT_HIGH) loseLife();
+  }
+
+  /** One frame of play: walk, flip pads, pickups, the aimed block, the void. */
+  function update(dt, controls) {
+    if (state.messageLeft > 0) state.messageLeft = Math.max(0, state.messageLeft - dt);
+    if (state.mode !== MODE_PLAY) return;
+    state.time += dt;
+    player.update(dt, controls);
+    checkPads();
+    if (state.mode !== MODE_PLAY) return;
+    checkStones();
+    if (state.mode !== MODE_PLAY) return;
+    checkVoid();
+    if (state.mode !== MODE_PLAY) return;
+    state.target = raycast();
+  }
+
+  function setSelected(index) {
+    if (index < 0 || index >= HOTBAR.length) return;
+    state.selected = index;
+    emit('select', index);
+  }
+
+  const game = {
+    world,
+    player,
+    state,
+    on,
+    restart,
+    backToTitle,
+    update,
+    mine,
+    place,
+    breakBlock,
+    putBlock,
+    flipGravity,
+    setSelected,
+    raycast,
+    placeAtSpawn,
+    sectionsFor,
+    eyeHeight: EYE_HEIGHT,
+  };
+
+  placeAtSpawn();
+  return game;
 }

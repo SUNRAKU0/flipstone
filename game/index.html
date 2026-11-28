@@ -3,82 +3,366 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Flipstone — a voxel island that falls both ways</title>
-<link rel="stylesheet" href="./src/style.css">
+<title>Flipstone — the sky island that hangs upside down</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%230b0818'/%3E%3Cpath d='M8 2.5 13.5 8 8 13.5 2.5 8Z' fill='%23ffd166'/%3E%3Cpath d='M8 5.5 10.5 8 8 10.5 5.5 8Z' fill='%237ef4ff'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --gold: #ffd166;
+    --mint: #7ef4ff;
+    --rose: #ff7bd5;
+    --ink: #0b0818;
+    --paper: #efeafd;
+    --dim: #a79dc9;
+    --panel: rgba(11, 8, 24, 0.62);
+  }
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: #120c22;
+    color: var(--paper);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  #stage { position: fixed; inset: 0; }
+  #view { display: block; width: 100%; height: 100%; touch-action: none; }
+  body.playing #view { cursor: crosshair; }
+
+  #hud {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    user-select: none;
+    font-size: 14px;
+    letter-spacing: 0.01em;
+  }
+  .hud-top {
+    position: absolute;
+    top: 18px;
+    left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    align-items: flex-start;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: var(--panel);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.32);
+    backdrop-filter: blur(9px);
+    -webkit-backdrop-filter: blur(9px);
+    white-space: nowrap;
+  }
+  .pill .label {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.2em;
+    color: var(--dim);
+  }
+  .pill b { font-size: 16px; color: var(--gold); font-weight: 700; }
+  .pill .of { font-size: 12px; color: var(--dim); }
+  #stone-pips { display: flex; gap: 5px; margin-left: 2px; }
+  .stone-pip {
+    width: 7px;
+    height: 7px;
+    border-radius: 1px;
+    transform: rotate(45deg);
+    background: rgba(255, 255, 255, 0.16);
+    transition: background 0.15s ease, box-shadow 0.15s ease;
+  }
+  .stone-pip.lit { background: var(--gold); box-shadow: 0 0 9px rgba(255, 209, 102, 0.85); }
+  #life-pips { display: flex; gap: 6px; }
+  .life-pip {
+    width: 11px;
+    height: 11px;
+    border-radius: 3px;
+    background: #ff6b8a;
+    box-shadow: 0 0 7px rgba(255, 107, 138, 0.55);
+    transition: background 0.2s ease, box-shadow 0.2s ease;
+  }
+  .life-pip.lost { background: rgba(255, 255, 255, 0.13); box-shadow: none; }
+  #gravity-pill { transition: border-color 0.2s ease; }
+  #gravity-arrow { font-size: 17px; color: var(--mint); line-height: 1; }
+  #gravity-label { font-size: 12px; letter-spacing: 0.06em; color: #d8d2f2; }
+  #gravity-pill.up { border-color: rgba(255, 123, 213, 0.6); }
+  #gravity-pill.up #gravity-arrow { color: var(--rose); }
+
+  #crosshair {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 22px;
+    height: 22px;
+    transform: translate(-50%, -50%);
+    opacity: 0.85;
+  }
+  body:not(.playing) #crosshair { display: none; }
+  #crosshair::before,
+  #crosshair::after {
+    content: "";
+    position: absolute;
+    background: #fff;
+    box-shadow: 0 0 4px rgba(0, 0, 0, 0.7);
+  }
+  #crosshair::before { left: 10px; top: 1px; width: 2px; height: 20px; }
+  #crosshair::after { top: 10px; left: 1px; height: 2px; width: 20px; }
+
+  #toast {
+    position: absolute;
+    left: 50%;
+    bottom: 132px;
+    transform: translate(-50%, 8px);
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(11, 8, 24, 0.72);
+    border: 1px solid rgba(255, 209, 102, 0.35);
+    color: #ffe9b0;
+    font-size: 13.5px;
+    letter-spacing: 0.02em;
+    opacity: 0;
+    transition: opacity 0.25s ease, transform 0.25s ease;
+    white-space: nowrap;
+  }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  #hotbar-name {
+    position: absolute;
+    left: 50%;
+    bottom: 92px;
+    transform: translateX(-50%);
+    font-size: 11.5px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: #ded7f6;
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.9);
+    white-space: nowrap;
+  }
+  #hotbar {
+    position: absolute;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 7px;
+    pointer-events: auto;
+  }
+  .slot {
+    position: relative;
+    width: 62px;
+    padding: 6px 4px 5px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    background: rgba(11, 8, 24, 0.66);
+    color: var(--dim);
+    font: inherit;
+    cursor: pointer;
+    transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+  .slot:hover { border-color: rgba(255, 255, 255, 0.3); }
+  .slot.active {
+    transform: translateY(-6px);
+    border-color: rgba(255, 209, 102, 0.9);
+    background: rgba(30, 22, 48, 0.85);
+    box-shadow: 0 0 0 1px rgba(255, 209, 102, 0.35), 0 12px 26px rgba(0, 0, 0, 0.45);
+  }
+  .slot-key {
+    position: absolute;
+    top: 4px;
+    left: 6px;
+    font-size: 9.5px;
+    color: rgba(255, 255, 255, 0.5);
+  }
+  .slot-icon {
+    width: 34px;
+    height: 34px;
+    image-rendering: pixelated;
+    border-radius: 3px;
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+  }
+  .slot-name {
+    font-size: 8.4px;
+    letter-spacing: 0.03em;
+    text-align: center;
+    line-height: 1.15;
+    color: #b7add8;
+    overflow: hidden;
+    max-height: 20px;
+  }
+  .slot.active .slot-name { color: #ffe9b0; }
+
+  .hud-top, #hotbar, #hotbar-name, #toast { transition: opacity 0.25s ease, transform 0.25s ease; }
+  body:not(.playing) .hud-top,
+  body:not(.playing) #hotbar,
+  body:not(.playing) #hotbar-name { opacity: 0; }
+
+  #overlay {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding: 4vh 4vw;
+    background: radial-gradient(ellipse at 50% 55%, rgba(8, 5, 18, 0.35), rgba(8, 5, 18, 0.78));
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.3s ease;
+  }
+  #overlay.show { opacity: 1; visibility: visible; }
+  .card {
+    pointer-events: auto;
+    width: min(760px, 90vw);
+    max-height: 92vh;
+    overflow: auto;
+    padding: 30px 40px 26px;
+    border-radius: 24px;
+    text-align: center;
+    background: linear-gradient(165deg, rgba(26, 20, 52, 0.95), rgba(9, 7, 20, 0.95));
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 34px 90px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+  .eyebrow {
+    margin: 0;
+    font-size: 10.5px;
+    letter-spacing: 0.3em;
+    text-transform: uppercase;
+    color: #9d93c9;
+  }
+  .logo {
+    margin: 8px 0 2px;
+    padding-left: 0.16em;
+    font-size: clamp(46px, 8.4vw, 86px);
+    font-weight: 800;
+    letter-spacing: 0.16em;
+    color: #ffe6a3;
+    text-shadow: 0 0 38px rgba(255, 186, 74, 0.5), 0 7px 0 rgba(0, 0, 0, 0.32);
+  }
+  .logo.small { font-size: clamp(34px, 5.6vw, 58px); color: #ffb3c4; text-shadow: 0 0 34px rgba(255, 96, 132, 0.4), 0 6px 0 rgba(0, 0, 0, 0.3); }
+  .tagline {
+    margin: 6px auto 0;
+    max-width: 560px;
+    font-size: 16.5px;
+    line-height: 1.5;
+    color: #d7cff2;
+  }
+  .lead {
+    margin: 12px auto 0;
+    max-width: 600px;
+    font-size: 14px;
+    line-height: 1.62;
+    color: #b4aad6;
+  }
+  .lead b { color: var(--gold); }
+  .lead em { color: var(--mint); font-style: normal; }
+  .keys {
+    list-style: none;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 7px;
+    max-width: 620px;
+    margin: 20px auto 0;
+    padding: 0;
+    font-size: 12px;
+  }
+  .keys li {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 7px 4px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .keys b { color: #ffe6a3; font-size: 11.5px; letter-spacing: 0.03em; }
+  .keys span { color: #a79dc9; font-size: 10.5px; }
+  .play {
+    margin-top: 22px;
+    padding: 13px 30px;
+    border: 0;
+    border-radius: 999px;
+    font: inherit;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: #2a1b06;
+    background: linear-gradient(180deg, #ffe08a, #f7b93f);
+    box-shadow: 0 12px 30px rgba(247, 185, 63, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.6);
+    cursor: pointer;
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
+  }
+  .play:hover { transform: translateY(-2px); box-shadow: 0 16px 34px rgba(247, 185, 63, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.6); }
+  .fine { margin: 14px 0 0; font-size: 11.5px; color: #8b82ad; }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 9px;
+    margin: 22px 0 0;
+  }
+  .stats div {
+    padding: 10px 6px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .stats dt {
+    font-size: 9.5px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: #9d93c9;
+  }
+  .stats dd {
+    margin: 5px 0 0;
+    font-size: 19px;
+    font-weight: 700;
+    color: #ffe6a3;
+    font-variant-numeric: tabular-nums;
+  }
+  .win-card .tagline, .over-card .tagline { font-size: 15px; }
+  @media (max-width: 620px) {
+    .keys { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .card { padding: 22px 18px; }
+  }
+</style>
 </head>
 <body>
-<canvas id="stage" aria-label="Flipstone: a voxel sandbox on two islands where gravity can be reversed"></canvas>
-
-<div id="hud" class="hidden">
-  <div id="stats">
-    <div class="stat" id="sun-stat">
-      <span class="tag">SUNSTONES</span>
-      <span class="value" id="sun-value">0 / 12</span>
-      <div class="sun-bar"><i id="sun-fill"></i></div>
+<div id="stage">
+  <canvas id="view" aria-label="Flipstone: a voxel sky island sandbox where gravity can flip"></canvas>
+  <div id="hud">
+    <div class="hud-top">
+      <div class="pill" id="stone-pill">
+        <span class="label">Sunstones</span>
+        <b id="stone-count">0</b><span class="of">/ 12</span>
+        <div id="stone-pips" aria-hidden="true"></div>
+      </div>
+      <div class="pill" id="life-pill">
+        <span class="label">Lives</span>
+        <div id="life-pips"></div>
+      </div>
+      <div class="pill" id="gravity-pill">
+        <span id="gravity-arrow">↓</span>
+        <span id="gravity-label">gravity down</span>
+      </div>
     </div>
-    <div class="stat">
-      <span class="tag">LIVES</span>
-      <span class="value" id="life-value">◆◆◆</span>
-    </div>
-    <div class="stat" id="gravity-stat">
-      <span class="tag">GRAVITY</span>
-      <span class="value" id="gravity-value">▼ groundward</span>
-    </div>
+    <div id="crosshair" aria-hidden="true"></div>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <div id="hotbar-name">Verdant Sod</div>
+    <div id="hotbar" aria-label="Block hotbar"></div>
   </div>
-
-  <div id="crosshair"><span></span><span></span></div>
-
-  <div id="hotbar" role="listbox" aria-label="block palette"></div>
-
-  <div id="hint">G flip gravity &nbsp;·&nbsp; LMB mine &nbsp;·&nbsp; RMB place &nbsp;·&nbsp; WASD walk &nbsp;·&nbsp; Space jump &nbsp;·&nbsp; 1–6 blocks &nbsp;·&nbsp; R restart</div>
-  <div id="toast"></div>
-  <div id="flash"></div>
+  <div id="overlay" class="show" aria-hidden="false"></div>
 </div>
-
-<section id="title" class="screen">
-  <div class="panel">
-    <h1 class="logo">FLIP<span>STONE</span></h1>
-    <p class="kicker">two islands. one law of gravity. twelve sunstones.</p>
-    <p class="blurb">
-      Tread the green lowland, break its blocks, build with them. Then press <b>G</b> and fall
-      <em>upward</em> onto the inverted sky island, where the ceiling is your floor and everything
-      you build hangs beneath you. Gather all twelve sunstones before the void takes your last life.
-    </p>
-    <div class="keys">
-      <span><b>WASD</b> walk</span><span><b>Mouse</b> look</span><span><b>Space</b> jump</span>
-      <span><b>LMB</b> mine</span><span><b>RMB</b> place</span><span><b>1–6</b> blocks</span>
-      <span><b>G</b> flip gravity</span><span><b>R</b> restart</span>
-    </div>
-    <button id="start-button" class="cta">Click to fall in</button>
-    <p class="tiny">pointer lock · desktop Chrome · sound on</p>
-  </div>
-</section>
-
-<section id="paused" class="screen hidden">
-  <div class="panel small">
-    <h2>Paused</h2>
-    <p>Click to grab the mouse again.</p>
-  </div>
-</section>
-
-<section id="win" class="screen hidden">
-  <div class="panel">
-    <h1 class="logo win-logo">ALL TWELVE</h1>
-    <p class="kicker">the sky island hums with light again</p>
-    <p class="blurb" id="win-line">You gathered every sunstone in 0:00.</p>
-    <button id="win-button" class="cta">Flip once more (R)</button>
-  </div>
-</section>
-
-<section id="gameover" class="screen hidden">
-  <div class="panel">
-    <h1 class="logo lose-logo">LOST TO THE VOID</h1>
-    <p class="kicker">three falls and the rock keeps your bones</p>
-    <p class="blurb" id="lose-line">You gathered 0 of 12 sunstones.</p>
-    <button id="lose-button" class="cta">Try again (R)</button>
-  </div>
-</section>
-
 <script src="./vendor/three.min.js"></script>
 <script type="module" src="./src/main.js"></script>
 </body>

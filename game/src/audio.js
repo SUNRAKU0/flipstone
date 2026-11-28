@@ -1,102 +1,106 @@
-// Flipstone's voice: small synthesised bleeps (no audio files, nothing to load over the wire).
+// Sound, synthesised in the browser: no audio files, no network. Every cue is a short
+// oscillator sweep or a filtered noise burst, made with the Web Audio API the first time the
+// player interacts, and silently skipped if the browser refuses an audio context.
 
-export class Bleeps {
-  constructor() {
-    this.ctx = null;
-    this.master = null;
-    this.muted = false;
-  }
+export function createAudio() {
+  let context = null;
+  let master = null;
+  let allowed = false;
 
-  /** Browsers only allow audio after a gesture; call this from a click or a key press. */
-  unlock() {
-    if (!this.ctx) {
-      const Ctor = window.AudioContext || window.webkitAudioContext;
-      if (!Ctor) return;
-      this.ctx = new Ctor();
-      this.master = this.ctx.createGain();
-      this.master.gain.value = 0.32;
-      this.master.connect(this.ctx.destination);
+  function ensure() {
+    if (!allowed) return null;
+    if (context) {
+      if (context.state === 'suspended') context.resume().catch(() => {});
+      return context;
     }
-    if (this.ctx.state === 'suspended') this.ctx.resume();
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) return null;
+    try {
+      context = new AudioCtor();
+      master = context.createGain();
+      master.gain.value = 0.28;
+      master.connect(context.destination);
+    } catch {
+      context = null;
+    }
+    return context;
   }
 
-  tone({ freq, to, type = 'square', duration = 0.12, gain = 0.25, delay = 0, sweep = 'exponential' }) {
-    if (!this.ctx || this.muted) return;
-    const now = this.ctx.currentTime + delay;
-    const osc = this.ctx.createOscillator();
-    const amp = this.ctx.createGain();
+  function tone({ from, to = from, dur = 0.14, type = 'sine', gain = 0.5, delay = 0 }) {
+    const ctx = ensure();
+    if (!ctx || !master) return;
+    const start = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    const amp = ctx.createGain();
     osc.type = type;
-    osc.frequency.setValueAtTime(Math.max(30, freq), now);
-    if (to && to !== freq) {
-      if (sweep === 'exponential') osc.frequency.exponentialRampToValueAtTime(Math.max(30, to), now + duration);
-      else osc.frequency.linearRampToValueAtTime(to, now + duration);
-    }
-    amp.gain.setValueAtTime(0.0001, now);
-    amp.gain.exponentialRampToValueAtTime(gain, now + 0.012);
-    amp.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    osc.frequency.setValueAtTime(from, start);
+    if (to !== from) osc.frequency.exponentialRampToValueAtTime(Math.max(20, to), start + dur);
+    amp.gain.setValueAtTime(0.0001, start);
+    amp.gain.exponentialRampToValueAtTime(gain, start + 0.012);
+    amp.gain.exponentialRampToValueAtTime(0.0001, start + dur);
     osc.connect(amp);
-    amp.connect(this.master);
-    osc.start(now);
-    osc.stop(now + duration + 0.02);
+    amp.connect(master);
+    osc.start(start);
+    osc.stop(start + dur + 0.02);
   }
 
-  noise(duration = 0.18, gain = 0.18, delay = 0) {
-    if (!this.ctx || this.muted) return;
-    const now = this.ctx.currentTime + delay;
-    const frames = Math.floor(this.ctx.sampleRate * duration);
-    const buffer = this.ctx.createBuffer(1, frames, this.ctx.sampleRate);
+  function noise({ dur = 0.1, gain = 0.4, cutoff = 1400, delay = 0 }) {
+    const ctx = ensure();
+    if (!ctx) return;
+    const frames = Math.max(1, Math.floor(ctx.sampleRate * dur));
+    const buffer = ctx.createBuffer(1, frames, ctx.sampleRate);
     const data = buffer.getChannelData(0);
-    for (let i = 0; i < frames; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / frames) ** 2;
-    const source = this.ctx.createBufferSource();
+    for (let i = 0; i < frames; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / frames);
+    const source = ctx.createBufferSource();
     source.buffer = buffer;
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.value = 900;
-    const amp = this.ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = cutoff;
+    const amp = ctx.createGain();
     amp.gain.value = gain;
     source.connect(filter);
     filter.connect(amp);
-    amp.connect(this.master);
-    source.start(now);
+    amp.connect(master);
+    source.start(ctx.currentTime + delay);
   }
 
-  mine(block) {
-    this.noise(0.14, 0.15);
-    this.tone({ freq: 190 + (block % 5) * 22, to: 90, type: 'square', duration: 0.1, gain: 0.16 });
-  }
-
-  place(block) {
-    this.tone({ freq: 240 + (block % 5) * 26, to: 400, type: 'triangle', duration: 0.09, gain: 0.2 });
-    this.noise(0.06, 0.06);
-  }
-
-  flip(upward) {
-    this.noise(0.5, 0.12);
-    this.tone({ freq: upward ? 130 : 640, to: upward ? 720 : 110, type: 'sawtooth', duration: 0.42, gain: 0.14, sweep: 'linear' });
-    this.tone({ freq: upward ? 65 : 320, to: upward ? 320 : 60, type: 'sine', duration: 0.5, gain: 0.2 });
-  }
-
-  pickup(count) {
-    const root = 780 + Math.min(count, 12) * 12;
-    this.tone({ freq: root, to: root, type: 'sine', duration: 0.12, gain: 0.24 });
-    this.tone({ freq: root * 1.5, to: root * 1.5, type: 'sine', duration: 0.16, gain: 0.2, delay: 0.07 });
-    this.tone({ freq: root * 2, to: root * 2, type: 'triangle', duration: 0.2, gain: 0.12, delay: 0.14 });
-  }
-
-  hurt() {
-    this.noise(0.4, 0.2);
-    this.tone({ freq: 170, to: 55, type: 'sawtooth', duration: 0.45, gain: 0.2, sweep: 'linear' });
-  }
-
-  win() {
-    const notes = [523.25, 659.25, 783.99, 1046.5];
-    notes.forEach((freq, i) => {
-      this.tone({ freq, to: freq, type: 'triangle', duration: 0.32, gain: 0.22, delay: i * 0.13 });
-      this.tone({ freq: freq * 2, to: freq * 2, type: 'sine', duration: 0.28, gain: 0.08, delay: i * 0.13 + 0.02 });
-    });
-  }
-
-  step() {
-    this.noise(0.05, 0.035);
-  }
+  return {
+    unlock() {
+      allowed = true;
+      ensure();
+    },
+    mine() {
+      noise({ dur: 0.09, gain: 0.5, cutoff: 900 });
+      tone({ from: 260, to: 150, dur: 0.1, type: 'triangle', gain: 0.35 });
+    },
+    place() {
+      noise({ dur: 0.06, gain: 0.3, cutoff: 2200 });
+      tone({ from: 200, to: 320, dur: 0.1, type: 'triangle', gain: 0.4 });
+    },
+    collect() {
+      tone({ from: 660, dur: 0.16, type: 'sine', gain: 0.4 });
+      tone({ from: 990, dur: 0.22, type: 'sine', gain: 0.32, delay: 0.09 });
+    },
+    flip() {
+      tone({ from: 150, to: 640, dur: 0.4, type: 'sawtooth', gain: 0.22 });
+      tone({ from: 90, to: 380, dur: 0.42, type: 'sine', gain: 0.4 });
+      noise({ dur: 0.3, gain: 0.18, cutoff: 600 });
+    },
+    life() {
+      tone({ from: 340, to: 120, dur: 0.5, type: 'triangle', gain: 0.4 });
+      noise({ dur: 0.35, gain: 0.2, cutoff: 500 });
+    },
+    win() {
+      const notes = [523, 659, 784, 1046];
+      notes.forEach((freq, i) => tone({ from: freq, dur: 0.34, type: 'sine', gain: 0.36, delay: i * 0.13 }));
+    },
+    over() {
+      tone({ from: 220, to: 82, dur: 0.9, type: 'sawtooth', gain: 0.24 });
+      tone({ from: 110, to: 55, dur: 1.1, type: 'sine', gain: 0.32 });
+    },
+    start() {
+      tone({ from: 392, to: 523, dur: 0.3, type: 'sine', gain: 0.3 });
+      tone({ from: 523, to: 784, dur: 0.34, type: 'sine', gain: 0.22, delay: 0.1 });
+    },
+  };
 }

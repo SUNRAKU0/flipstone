@@ -1,98 +1,106 @@
-// Keyboard, mouse and pointer lock: held keys for walking, one-shot callbacks for everything else.
+// Keyboard and mouse. Movement keys are held state, while the one-shot presses (flip,
+// restart, hotbar picks) are queued so a frame never loses a tap. Mouse look only turns the
+// camera while the pointer is locked to the canvas; left click mines and right click places.
 
-import { VIEW } from './config.js';
+export const SENSITIVITY = 0.0022;
 
-export class Input {
-  constructor(canvas) {
-    this.canvas = canvas;
-    this.held = new Set();
-    this.lookX = 0;
-    this.lookY = 0;
-    this.handlers = { mine: [], place: [], flip: [], restart: [], slot: [], pause: [], resume: [] };
-    this.locked = false;
-    this.frameMine = false;
-    this.framePlace = false;
+export function createInput(canvas) {
+  const down = new Set();
+  const actions = [];
+  const buttons = { left: false, right: false };
+  let lookX = 0;
+  let lookY = 0;
 
-    window.addEventListener('keydown', (event) => this.onKeyDown(event));
-    window.addEventListener('keyup', (event) => this.held.delete(event.code));
-    window.addEventListener('blur', () => this.held.clear());
+  const push = (action) => actions.push(action);
 
-    canvas.addEventListener('mousedown', (event) => this.onMouseDown(event));
-    canvas.addEventListener('contextmenu', (event) => event.preventDefault());
-
-    document.addEventListener('pointerlockchange', () => {
-      this.locked = document.pointerLockElement === this.canvas;
-      if (!this.locked) this.emit('pause');
-    });
-    document.addEventListener('mousemove', (event) => {
-      if (!this.locked) return;
-      this.lookX += event.movementX * VIEW.sensitivity;
-      this.lookY += event.movementY * VIEW.sensitivity;
-    });
-  }
-
-  on(name, handler) {
-    this.handlers[name].push(handler);
-  }
-
-  emit(name, value) {
-    for (const handler of this.handlers[name]) handler(value);
-  }
-
-  onKeyDown(event) {
-    const code = event.code;
-    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(code)) event.preventDefault();
-    if (!this.held.has(code)) {
-      if (code === 'KeyG') this.emit('flip');
-      if (code === 'KeyR') this.emit('restart');
-      if (code.startsWith('Digit')) {
-        const slot = Number(code.slice(5));
-        if (slot >= 1 && slot <= 6) this.emit('slot', slot - 1);
-      }
-      if (code === 'Space') this.jumpPressed = true;
-    }
-    this.held.add(code);
-  }
-
-  onMouseDown(event) {
-    if (!this.locked) {
-      this.lock();
-      this.emit('resume');
+  window.addEventListener('keydown', (event) => {
+    if (event.repeat) {
+      if (event.code === 'Space') event.preventDefault();
       return;
     }
-    if (event.button === 0) this.frameMine = true;
-    if (event.button === 2) this.framePlace = true;
-  }
+    const code = event.code;
+    if (code === 'Space' || code.startsWith('Arrow')) event.preventDefault();
+    if (/^Digit[1-6]$/.test(code)) push({ type: 'slot', index: Number(code.slice(5)) - 1 });
+    else if (code === 'KeyG') push({ type: 'flip' });
+    else if (code === 'KeyR') push({ type: 'restart' });
+    else if (code === 'KeyF') push({ type: 'flip' });
+    down.add(code);
+  });
 
-  lock() {
-    if (this.canvas.requestPointerLock) this.canvas.requestPointerLock();
-  }
+  window.addEventListener('keyup', (event) => down.delete(event.code));
+  window.addEventListener('blur', () => {
+    down.clear();
+    buttons.left = false;
+    buttons.right = false;
+  });
 
-  move() {
-    const forward = (this.held.has('KeyW') ? 1 : 0) - (this.held.has('KeyS') ? 1 : 0);
-    const right = (this.held.has('KeyD') ? 1 : 0) - (this.held.has('KeyA') ? 1 : 0);
-    return {
-      forward,
-      right,
-      sprint: this.held.has('ShiftLeft') || this.held.has('ShiftRight'),
-      jump: this.held.has('Space'),
-    };
-  }
+  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
 
-  /** Mouse movement since the last frame, consumed once. */
-  takeLook() {
-    const dx = this.lookX;
-    const dy = this.lookY;
-    this.lookX = 0;
-    this.lookY = 0;
-    return { dx, dy };
-  }
+  canvas.addEventListener('pointerdown', (event) => {
+    if (event.button === 0) {
+      buttons.left = true;
+      push({ type: 'mine' });
+    } else if (event.button === 2) {
+      buttons.right = true;
+      push({ type: 'place' });
+    } else {
+      return;
+    }
+    event.preventDefault();
+    if (document.pointerLockElement !== canvas) {
+      const request = canvas.requestPointerLock();
+      if (request && typeof request.catch === 'function') request.catch(() => {});
+    }
+  });
 
-  takeClicks() {
-    const mine = this.frameMine;
-    const place = this.framePlace;
-    this.frameMine = false;
-    this.framePlace = false;
-    return { mine, place };
-  }
+  window.addEventListener('pointerup', (event) => {
+    if (event.button === 0) buttons.left = false;
+    if (event.button === 2) buttons.right = false;
+  });
+
+  window.addEventListener('mousemove', (event) => {
+    if (document.pointerLockElement !== canvas) return;
+    lookX += event.movementX || 0;
+    lookY += event.movementY || 0;
+  });
+
+  window.addEventListener('wheel', (event) => {
+    if (document.pointerLockElement !== canvas) return;
+    push({ type: 'slotStep', direction: Math.sign(event.deltaY) });
+  }, { passive: true });
+
+  window.addEventListener('pointerlockchange', () => {
+    if (document.pointerLockElement !== canvas) buttons.left = false;
+  });
+
+  return {
+    buttons,
+    isLocked() {
+      return document.pointerLockElement === canvas;
+    },
+    requestLock() {
+      if (document.pointerLockElement === canvas) return;
+      const request = canvas.requestPointerLock();
+      if (request && typeof request.catch === 'function') request.catch(() => {});
+    },
+    /** Walk intent from the held keys, as forward/right in -1..1. */
+    movement() {
+      const forward = (down.has('KeyW') || down.has('ArrowUp') ? 1 : 0) - (down.has('KeyS') || down.has('ArrowDown') ? 1 : 0);
+      const right = (down.has('KeyD') || down.has('ArrowRight') ? 1 : 0) - (down.has('KeyA') || down.has('ArrowLeft') ? 1 : 0);
+      return { forward, right, jump: down.has('Space') };
+    },
+    /** Whole-key press state, for the verification harness and shake-off checks. */
+    isDown(code) {
+      return down.has(code);
+    },
+    takeActions() {
+      return actions.splice(0, actions.length);
+    },
+    takeLook() {
+      const look = { x: lookX, y: lookY };
+      lookX = 0;
+      lookY = 0;
+      return look;
+    },
+  };
 }

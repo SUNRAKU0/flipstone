@@ -1,135 +1,118 @@
-// Staged scenes for the entry's screenshots: ?shot=start|play|twist|win builds a world state, parks
-// the camera on it and flips window.__shotReady when the frame is up.
+// The four screenshot scenes, each staged from the real world and the real rules: a title
+// view, a lowland at work (mined pit, built tower, three sunstones tallied), the twist at work
+// (standing on the sky island's underside with gravity pulling up), and the win card.
 
-import { BLOCK, BODY, ISLANDS, SUNSTONE_TOTAL } from './config.js';
+import { GRAVITY, PRISM, CHALK, CINDER, TOTAL_SUNSTONES } from './config.js';
+import { MODE_PLAY, MODE_TITLE, MODE_WON } from './game.js';
 
-/** Point the body at a world position from where it stands. */
-function pose(game, x, y, z, target) {
-  const player = game.player;
-  player.pos.x = x;
-  player.pos.y = y;
-  player.pos.z = z;
-  player.vel.x = player.vel.y = player.vel.z = 0;
-  const eyeY = y + BODY.eye;
-  const dx = target[0] - x;
-  const dy = target[1] - eyeY;
-  const dz = target[2] - z;
-  player.yaw = Math.atan2(-dx, -dz);
-  player.pitch = Math.atan2(dy, Math.hypot(dx, dz));
+function surfaceTop(world, x, z) {
+  return world.lowlandTopAt(x, z) + 1;
 }
 
-function settle(game, delay = 500) {
-  game.frozen = true;
-  game.updateCamera();
-  game.view.update(0.016, game.view.camera);
-  game.view.render();
-  setTimeout(() => {
-    window.__shotReady = true;
-  }, delay);
-}
-
-/** A low wall and a glass step or two, so the shots show blocks placed as well as broken. */
-function raiseStones(world, ground) {
-  for (let x = 33; x <= 36; x++) {
-    world.set(x, ground + 1, 47, BLOCK.CINDER);
-    world.set(x, ground + 2, 47, x === 36 ? BLOCK.PRISM : BLOCK.CINDER);
-  }
-  world.set(37, ground + 1, 46, BLOCK.PRISM);
-  world.set(37, ground + 1, 45, BLOCK.PRISM);
-  world.set(37, ground + 1, 44, BLOCK.CHALK);
-  world.set(32, ground + 1, 45, BLOCK.VOIDWOOD);
-  world.set(32, ground + 2, 45, BLOCK.VOIDWOOD);
-  world.set(32, ground + 3, 45, BLOCK.SOD);
-  // A dug-out pit with a slate lip, showing mining.
-  for (let x = 28; x <= 30; x++) {
-    for (let z = 36; z <= 38; z++) {
-      world.set(x, ground, z, BLOCK.AIR);
-      world.set(x, ground - 1, z, x === 29 && z === 37 ? BLOCK.CINDER : BLOCK.AIR);
+function takeStones(game, count, skip = 0) {
+  for (const stone of game.world.stones) {
+    if (count <= 0) break;
+    if (stone.taken) continue;
+    if (skip > 0) {
+      skip -= 1;
+      continue;
     }
+    stone.taken = true;
+    game.state.sunstones += 1;
+    count -= 1;
   }
 }
 
-export function applyShot(game, name) {
-  const world = game.world;
-  const hud = game.hud;
-
-  hud.toast('', 0);
-  game.state = 'playing';
-  game.hud.showScreen(null);
-  game.hud.showHud(true);
-  game.frozen = true;
-
-  if (name === 'start') {
-    game.state = 'title';
-    hud.showHud(false);
-    hud.showScreen('title');
-    game.view.setGravity(1);
-    pose(game, 14, 33, 79, [44, 34, 32]);
-    settle(game, 700);
-    return;
-  }
+/** Set `game` to the named scene (title, play, flip or win) and leave it ready to paint. */
+export function stageShot(name, game) {
+  game.backToTitle();
+  const { state, player, world } = game;
 
   if (name === 'play') {
-    const ground = world.findLowlandTop(40, 40);
-    raiseStones(world, ground);
-    game.view.setWorld(world);
-    game.player.gravity = 1;
-    game.view.setGravity(1);
-    hud.setGravity(false);
-    game.collected = 3;
-    hud.setSunstones(3, SUNSTONE_TOTAL);
-    hud.setLives(3, 3);
-    const px = 27, pz = 55;
-    const gy = world.findLowlandTop(px, pz);
-    pose(game, px + 0.5, gy + 1.05, pz + 0.5, [44, 32, 34]);
-    settle(game, 600);
+    state.mode = MODE_PLAY;
+    const top = surfaceTop(world, 35, 37);
+    player.setPosition(35.5, top + 0.02, 37.5);
+    player.yaw = 0.37;
+    player.pitch = 0.04;
+
+    // A pit the player just dug, its inner faces bare stone and chalk.
+    for (const [x, z] of [[34, 34], [35, 34], [34, 35], [35, 35], [34, 33], [35, 33]]) {
+      const y = world.lowlandTopAt(x, z);
+      game.breakBlock(x, y, z);
+      game.breakBlock(x, y - 1, z);
+      game.breakBlock(x, y - 2, z);
+    }
+    // And a build: a cinderbrick footing, a prismglass watchtower, a chalk cap.
+    const bx = 39;
+    const bz = 32;
+    const base = surfaceTop(world, bx, bz);
+    game.putBlock(bx, base, bz, CINDER);
+    game.putBlock(bx + 1, base, bz, CINDER);
+    game.putBlock(bx, base + 1, bz, PRISM);
+    game.putBlock(bx, base + 2, bz, PRISM);
+    game.putBlock(bx, base + 3, bz, CHALK);
+    game.putBlock(bx + 1, base + 1, bz, PRISM);
+    takeStones(game, 3, 1);
+    state.selected = 3;
+    state.time = 96;
+    state.mined = 14;
+    state.placed = 6;
+    state.message = 'Sunstone 3 of 12';
+    state.messageLeft = 3.5;
+    state.target = game.raycast();
     return;
   }
 
-  if (name === 'twist') {
-    // A glass walkway built along the sky island's underside, with a cinderbrick stair hanging off it.
-    let bottom = world.findSkyBottom(50, 34);
-    if (bottom < 0) bottom = ISLANDS.sky.underside;
-    const deck = bottom - 1;
-    for (let x = 40; x <= 58; x++) {
-      world.set(x, deck, 34, x % 7 === 0 ? BLOCK.CHALK : BLOCK.PRISM);
-      if (x >= 48) world.set(x, deck, 35, BLOCK.PRISM);
-    }
-    // A stair of cinderbrick and voidwood hanging off the walkway's far end.
-    for (let i = 1; i <= 4; i++) {
-      world.set(41, deck - i, 34, BLOCK.CINDER);
-      world.set(42, deck - i, 34, i < 4 ? BLOCK.CINDER : BLOCK.VOIDWOOD);
-    }
-    world.set(40, deck - 1, 35, BLOCK.SOD);
-    world.set(40, deck - 2, 35, BLOCK.SOD);
-    world.set(58, deck - 1, 34, BLOCK.CHALK);
-    game.view.setWorld(world);
-    game.view.syncSunstones(world);
+  if (name === 'flip') {
+    state.mode = MODE_PLAY;
+    const base = world.lowestAt(31, 33, 40);
+    const ceiling = base > 0 ? base : 58;
+    player.gravity = -GRAVITY;
+    state.gravityUp = true;
+    player.setPosition(30.5, ceiling - 1.77, 33.5);
+    // Face the rim: the island's soil ceiling overhead, a built shelf hanging below it, and the
+    // lowland and open sky far beneath the boots.
+    player.yaw = -2.36;
+    player.pitch = 0.2;
 
-    game.player.gravity = -1;
-    game.view.setGravity(-1);
-    hud.setGravity(true);
-    game.collected = 7;
-    hud.setSunstones(7, SUNSTONE_TOTAL);
-    hud.setLives(2, 3);
-    pose(game, 78, deck - 12, 49, [44, deck - 3, 33]);
-    settle(game, 900);
+    // Building on a ceiling: blocks placed downward, and a window mined out of the roof.
+    for (const [x, z] of [[33, 34], [33, 35], [34, 34], [34, 35]]) game.breakBlock(x, ceiling, z);
+    game.putBlock(32, ceiling - 1, 35, PRISM);
+    game.putBlock(33, ceiling - 1, 35, PRISM);
+    game.putBlock(31, ceiling - 1, 36, CHALK);
+    game.putBlock(32, ceiling - 1, 36, CHALK);
+    takeStones(game, 5);
+    state.selected = 3;
+    state.flips = 2;
+    state.time = 151;
+    state.mined = 22;
+    state.placed = 4;
+    state.message = 'Gravity pulls up: the ceiling is a floor';
+    state.messageLeft = 3.5;
+    state.target = game.raycast();
     return;
   }
 
   if (name === 'win') {
-    game.state = 'won';
-    game.collected = SUNSTONE_TOTAL;
-    hud.setSunstones(SUNSTONE_TOTAL, SUNSTONE_TOTAL);
-    hud.showHud(false);
-    hud.showScreen('win');
-    document.getElementById('win-line').textContent =
-      'Twelve sunstones, both islands turned inside out, in 3:47. The sky island hums.';
-    game.view.setGravity(1);
-    pose(game, 24, 31, 65, [45, 34, 33]);
-    settle(game, 700);
+    for (const stone of world.stones) stone.taken = true;
+    state.sunstones = TOTAL_SUNSTONES;
+    state.mode = MODE_WON;
+    state.time = 402;
+    state.flips = 7;
+    state.mined = 96;
+    state.placed = 74;
+    state.target = null;
+    const top = surfaceTop(world, 32, 38);
+    player.setPosition(32.5, top + 0.02, 38.5);
+    player.yaw = 0.18;
+    player.pitch = 0.26;
     return;
   }
 
-  settle(game, 400);
+  // Title: the ruin and the grove, a prismglass crown catching the low sun.
+  state.mode = MODE_TITLE;
+  const top = surfaceTop(world, 37, 42);
+  player.setPosition(37.5, top + 0.02, 42.5);
+  player.yaw = 0.84;
+  player.pitch = 0.17;
 }
