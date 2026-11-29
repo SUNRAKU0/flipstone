@@ -1,11 +1,11 @@
-// Keyboard and mouse. Movement keys are held state, while the one-shot presses (flip,
-// restart, hotbar picks) are queued so a frame never loses a tap. Mouse look only turns the
-// camera while the pointer is locked to the canvas; left click mines and right click places.
+// Keyboard and mouse. Movement keys stay held; one-shot presses (flip, restart, help, hotbar
+// picks) go through a queue so a frame can never swallow a tap. Mouse look turns the camera only
+// while the pointer is locked to the canvas; left click mines and right click places.
 
 export const SENSITIVITY = 0.0022;
 
 export function createInput(canvas) {
-  const down = new Set();
+  const held = new Set();
   const actions = [];
   const buttons = { left: false, right: false };
   let lookX = 0;
@@ -21,15 +21,17 @@ export function createInput(canvas) {
     const code = event.code;
     if (code === 'Space' || code.startsWith('Arrow')) event.preventDefault();
     if (/^Digit[1-6]$/.test(code)) push({ type: 'slot', index: Number(code.slice(5)) - 1 });
-    else if (code === 'KeyG') push({ type: 'flip' });
+    else if (code === 'KeyG' || code === 'KeyF') push({ type: 'flip' });
     else if (code === 'KeyR') push({ type: 'restart' });
-    else if (code === 'KeyF') push({ type: 'flip' });
-    down.add(code);
+    else if (code === 'KeyH') push({ type: 'help' });
+    else if (code === 'Escape') push({ type: 'closeHelp' });
+    held.add(code);
   });
 
-  window.addEventListener('keyup', (event) => down.delete(event.code));
+  window.addEventListener('keyup', (event) => held.delete(event.code));
+
   window.addEventListener('blur', () => {
-    down.clear();
+    held.clear();
     buttons.left = false;
     buttons.right = false;
   });
@@ -64,10 +66,14 @@ export function createInput(canvas) {
     lookY += event.movementY || 0;
   });
 
-  window.addEventListener('wheel', (event) => {
-    if (document.pointerLockElement !== canvas) return;
-    push({ type: 'slotStep', direction: Math.sign(event.deltaY) });
-  }, { passive: true });
+  window.addEventListener(
+    'wheel',
+    (event) => {
+      if (document.pointerLockElement !== canvas) return;
+      push({ type: 'slotStep', direction: Math.sign(event.deltaY) });
+    },
+    { passive: true },
+  );
 
   window.addEventListener('pointerlockchange', () => {
     if (document.pointerLockElement !== canvas) buttons.left = false;
@@ -83,15 +89,17 @@ export function createInput(canvas) {
       const request = canvas.requestPointerLock();
       if (request && typeof request.catch === 'function') request.catch(() => {});
     },
-    /** Walk intent from the held keys, as forward/right in -1..1. */
+    /** Walk intent from the held keys, as forward/right in -1..1, plus jump. */
     movement() {
-      const forward = (down.has('KeyW') || down.has('ArrowUp') ? 1 : 0) - (down.has('KeyS') || down.has('ArrowDown') ? 1 : 0);
-      const right = (down.has('KeyD') || down.has('ArrowRight') ? 1 : 0) - (down.has('KeyA') || down.has('ArrowLeft') ? 1 : 0);
-      return { forward, right, jump: down.has('Space') };
+      const forward =
+        (held.has('KeyW') || held.has('ArrowUp') ? 1 : 0) - (held.has('KeyS') || held.has('ArrowDown') ? 1 : 0);
+      const right =
+        (held.has('KeyD') || held.has('ArrowRight') ? 1 : 0) - (held.has('KeyA') || held.has('ArrowLeft') ? 1 : 0);
+      return { forward, right, jump: held.has('Space') };
     },
-    /** Whole-key press state, for the verification harness and shake-off checks. */
+    /** Whole-key press state, for the verification harness and windows losing focus. */
     isDown(code) {
-      return down.has(code);
+      return held.has(code);
     },
     takeActions() {
       return actions.splice(0, actions.length);

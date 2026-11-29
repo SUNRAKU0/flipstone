@@ -1,14 +1,15 @@
-// Everything the player sees: the sky dome and the sun hanging in it, the painted block atlas,
-// one three.js mesh per 16-block section (rebuilt only where a block changed), the twelve
-// sunstone crystals, and the outline around the block under the crosshair.
+// Everything the player sees: the sky dome and its sun, the painted block atlas, one three.js
+// mesh per 16-block section (rebuilt only where a block changed), the twelve sunstones, the
+// three moonshards, the three flip rings, the dust thrown by mining and building and pickups,
+// the title screen's slow orbit, and the outline on the aimed block.
 //
-// Every material this game creates is named, and the names are checked to be unique: the sun
-// and the sunstones are different things and never share one.
+// Every material this game creates has a fixed, unique name, and the names are checked at
+// startup: the sun and the sunstones are different things and must never share one.
 
-import { CHUNK, WORLD_X, WORLD_Y, WORLD_Z, EYE_HEIGHT } from './config.js';
+import { CHUNK, WORLD_X, WORLD_Y, WORLD_Z, EYE_HEIGHT, RING_RADIUS } from './config.js';
 import { SectionMeshBuilder, createAtlasCanvas } from './mesher.js';
 import { mulberry32 } from './random.js';
-import { MODE_PLAY } from './game.js';
+import { MODE_PLAY, MODE_TITLE } from './game.js';
 
 export const MATERIAL_NAMES = {
   sky: 'flipstone-sky-dome',
@@ -20,6 +21,13 @@ export const MATERIAL_NAMES = {
   sunstone: 'flipstone-sunstone-crystal',
   sunstoneCore: 'flipstone-sunstone-core',
   sunstoneHalo: 'flipstone-sunstone-halo',
+  moonshard: 'flipstone-moonshard-crystal',
+  moonshardCore: 'flipstone-moonshard-core',
+  moonshardHalo: 'flipstone-moonshard-halo',
+  ring: 'flipstone-flip-ring',
+  ringBead: 'flipstone-flip-ring-bead',
+  ringHalo: 'flipstone-flip-ring-halo',
+  dust: 'flipstone-dust-pool',
   aim: 'flipstone-aim-outline',
 };
 
@@ -29,6 +37,12 @@ const SECTION_Y = Math.ceil(WORLD_Y / CHUNK);
 const SECTION_Z = Math.ceil(WORLD_Z / CHUNK);
 const sectionKey = (cx, cy, cz) => `${cx},${cy},${cz}`;
 
+// The title camera circles the island pair from just above the lowland's skyline, so the first
+// screen is already the game's own world rather than a still picture.
+const ORBIT = { x: 32, y: 40, z: 32, radius: 45, height: 31 };
+const DUST_COUNT = 144;
+const DUST_PULL = 12;
+
 function assertUniqueMaterialNames() {
   const seen = new Set();
   for (const name of Object.values(MATERIAL_NAMES)) {
@@ -37,7 +51,7 @@ function assertUniqueMaterialNames() {
   }
 }
 
-/** A soft round glow sprite texture, painted once and shared by the sun and the sunstones. */
+/** A soft round glow sprite, painted once and shared by the sun, the stones and the rings. */
 function glowTexture() {
   const size = 96;
   const canvas = document.createElement('canvas');
@@ -54,6 +68,7 @@ function glowTexture() {
   return new THREE.CanvasTexture(canvas);
 }
 
+/** The dome: a vertical gradient from star-lit violet overhead to a warm horizon to deep blue. */
 function buildSkyDome() {
   const geometry = new THREE.SphereGeometry(300, 32, 22);
   const position = geometry.attributes.position;
@@ -68,18 +83,18 @@ function buildSkyDome() {
   ];
   const color = new THREE.Color();
   for (let i = 0; i < position.count; i += 1) {
-    const t = Math.min(1, Math.max(0, position.getY(i) / 300 * 0.5 + 0.5));
-    let a = stops[0];
-    let b = stops[stops.length - 1];
+    const t = Math.min(1, Math.max(0, (position.getY(i) / 300) * 0.5 + 0.5));
+    let low = stops[0];
+    let high = stops[stops.length - 1];
     for (let s = 0; s < stops.length - 1; s += 1) {
       if (t >= stops[s].t && t <= stops[s + 1].t) {
-        a = stops[s];
-        b = stops[s + 1];
+        low = stops[s];
+        high = stops[s + 1];
         break;
       }
     }
-    const k = b.t === a.t ? 0 : (t - a.t) / (b.t - a.t);
-    color.copy(a.color).lerp(b.color, k);
+    const k = high.t === low.t ? 0 : (t - low.t) / (high.t - low.t);
+    color.copy(low.color).lerp(high.color, k);
     colors[i * 3] = color.r;
     colors[i * 3 + 1] = color.g;
     colors[i * 3 + 2] = color.b;
@@ -97,11 +112,10 @@ function buildSkyDome() {
   return dome;
 }
 
+/** A fixed scatter of stars low in the sky, seeded so the field never changes between loads. */
 function buildStars() {
   const count = 260;
   const positions = new Float32Array(count * 3);
-  // The same seeded generator the islands use, so the star field is identical on every load
-  // without render.js carrying a second random number generator of its own.
   const rand = mulberry32(20261128);
   for (let i = 0; i < count; i += 1) {
     const angle = rand() * Math.PI * 2;
@@ -130,7 +144,11 @@ function buildStars() {
 export function createRenderer(canvas, world) {
   assertUniqueMaterialNames();
 
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+  const renderer = new THREE.WebGLRenderer({
+    canvas,
+    antialias: true,
+    powerPreference: 'high-performance',
+  });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.setSize(1, 1, false);
 
@@ -142,15 +160,13 @@ export function createRenderer(canvas, world) {
 
   scene.add(buildSkyDome());
   scene.add(buildStars());
-
   const glow = glowTexture();
 
-  // --- the sun: a flat disc with a halo, fixed in the sky ---
+  // --- the sun: a flat disc with a halo, fixed far out from the world ---
   const sunMaterial = new THREE.MeshBasicMaterial({ color: 0xfffbe6, fog: false, depthWrite: false });
   sunMaterial.name = MATERIAL_NAMES.sun;
   const sun = new THREE.Mesh(new THREE.CircleGeometry(14, 40), sunMaterial);
-  const sunDistance = 252;
-  sun.position.copy(SUN_DIRECTION).multiplyScalar(sunDistance);
+  sun.position.copy(SUN_DIRECTION).multiplyScalar(252);
   sun.lookAt(0, 0, 0);
   scene.add(sun);
 
@@ -168,7 +184,7 @@ export function createRenderer(canvas, world) {
   sunHalo.scale.setScalar(96);
   scene.add(sunHalo);
 
-  // --- the block atlas, painted once, sampled by every face ---
+  // --- the atlas, painted once and sampled by every block face ---
   const atlas = createAtlasCanvas();
   const atlasTexture = new THREE.CanvasTexture(atlas);
   atlasTexture.magFilter = THREE.NearestFilter;
@@ -189,7 +205,7 @@ export function createRenderer(canvas, world) {
   });
   glassMaterial.name = MATERIAL_NAMES.glass;
 
-  // --- the twelve sunstones ---
+  // --- the twelve sunstones: gold crystals that bob and turn over their ground ---
   const stonesGroup = new THREE.Group();
   scene.add(stonesGroup);
   const stoneGeometry = new THREE.OctahedronGeometry(0.33, 0);
@@ -209,13 +225,13 @@ export function createRenderer(canvas, world) {
   stoneHaloMaterial.name = MATERIAL_NAMES.sunstoneHalo;
 
   let boundStones = null;
-  let stoneSprites = [];
+  let stoneViews = [];
 
   function bindStones() {
     if (boundStones === world.stones) return;
     boundStones = world.stones;
-    for (const sprite of stoneSprites) stonesGroup.remove(sprite.root);
-    stoneSprites = world.stones.map((stone) => {
+    for (const view of stoneViews) stonesGroup.remove(view.root);
+    stoneViews = world.stones.map((stone) => {
       const root = new THREE.Group();
       root.position.set(stone.x, stone.y, stone.z);
       const core = new THREE.Mesh(stoneCoreGeometry, stoneCoreMaterial);
@@ -229,23 +245,191 @@ export function createRenderer(canvas, world) {
     });
   }
 
+  // --- the three moonshards: larger and colder than a sunstone, and only reachable after a
+  // flip turns the sky underfoot ---
+  const shardsGroup = new THREE.Group();
+  scene.add(shardsGroup);
+  const shardGeometry = new THREE.OctahedronGeometry(0.42, 0);
+  const shardCoreGeometry = new THREE.OctahedronGeometry(0.18, 0);
+  const shardMaterial = new THREE.MeshBasicMaterial({ color: 0x7ef4ff });
+  shardMaterial.name = MATERIAL_NAMES.moonshard;
+  const shardCoreMaterial = new THREE.MeshBasicMaterial({ color: 0xf2ffff });
+  shardCoreMaterial.name = MATERIAL_NAMES.moonshardCore;
+  const shardHaloMaterial = new THREE.SpriteMaterial({
+    map: glow,
+    color: 0x9df7ff,
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: false,
+    fog: false,
+  });
+  shardHaloMaterial.name = MATERIAL_NAMES.moonshardHalo;
+
+  let boundShards = null;
+  let shardViews = [];
+
+  function bindShards() {
+    if (boundShards === world.shards) return;
+    boundShards = world.shards;
+    for (const view of shardViews) shardsGroup.remove(view.root);
+    shardViews = world.shards.map((shard) => {
+      const root = new THREE.Group();
+      root.position.set(shard.x, shard.y, shard.z);
+      const core = new THREE.Mesh(shardCoreGeometry, shardCoreMaterial);
+      root.add(new THREE.Mesh(shardGeometry, shardMaterial));
+      root.add(core);
+      const halo = new THREE.Sprite(shardHaloMaterial);
+      halo.scale.setScalar(2.6);
+      root.add(halo);
+      shardsGroup.add(root);
+      return { shard, root, core };
+    });
+  }
+
+  // --- the three flip rings: wide pink hoops lying flat in the sky, their rims beaded with
+  // little mint lights so a hoop reads from a distance ---
+  const ringsGroup = new THREE.Group();
+  scene.add(ringsGroup);
+  const ringGeometry = new THREE.TorusGeometry(RING_RADIUS, 0.14, 8, 44);
+  const ringMaterial = new THREE.MeshBasicMaterial({ color: 0xff7bd5 });
+  ringMaterial.name = MATERIAL_NAMES.ring;
+  const beadGeometry = new THREE.SphereGeometry(0.13, 8, 6);
+  const beadMaterial = new THREE.MeshBasicMaterial({ color: 0x7ef4ff });
+  beadMaterial.name = MATERIAL_NAMES.ringBead;
+  const ringHaloMaterial = new THREE.SpriteMaterial({
+    map: glow,
+    color: 0xff9ae0,
+    transparent: true,
+    opacity: 0.45,
+    depthWrite: false,
+    fog: false,
+  });
+  ringHaloMaterial.name = MATERIAL_NAMES.ringHalo;
+
+  let boundRings = null;
+  let ringViews = [];
+
+  function bindRings() {
+    if (boundRings === world.rings) return;
+    boundRings = world.rings;
+    for (const view of ringViews) ringsGroup.remove(view.root);
+    ringViews = world.rings.map((ring) => {
+      const root = new THREE.Group();
+      root.position.set(ring.x, ring.y, ring.z);
+      // A torus is born in the xy plane; laid on its back it becomes a hoop to fall through.
+      const hoop = new THREE.Mesh(ringGeometry, ringMaterial);
+      hoop.rotation.x = Math.PI / 2;
+      root.add(hoop);
+      const beads = [];
+      for (let i = 0; i < 6; i += 1) {
+        const bead = new THREE.Mesh(beadGeometry, beadMaterial);
+        root.add(bead);
+        beads.push(bead);
+      }
+      const halo = new THREE.Sprite(ringHaloMaterial);
+      halo.scale.setScalar(5.6);
+      root.add(halo);
+      ringsGroup.add(root);
+      return { ring, root, halo, beads };
+    });
+  }
+
+  // --- dust: a pooled spray of little cubes thrown by mining, placing and every pickup. The
+  // cubes fall the way gravity currently pulls, so a flip turns the dust over too. ---
+  const dustGeometry = new THREE.BoxGeometry(0.16, 0.16, 0.16);
+  const dustPoolMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  dustPoolMaterial.name = MATERIAL_NAMES.dust;
+  const dustMaterials = new Map();
+  const dust = [];
+  for (let i = 0; i < DUST_COUNT; i += 1) {
+    const mesh = new THREE.Mesh(dustGeometry, dustPoolMaterial);
+    mesh.visible = false;
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+    dust.push({ mesh, life: 0, maxLife: 1, vx: 0, vy: 0, vz: 0, scale: 1 });
+  }
+  let dustCursor = 0;
+
+  /** One material per dust colour, created on first use and reused for the whole run. */
+  function dustMaterialFor(color) {
+    let material = dustMaterials.get(color);
+    if (!material) {
+      material = new THREE.MeshBasicMaterial({ color });
+      material.name = `flipstone-dust-${String(color).replace('#', '').toLowerCase()}`;
+      dustMaterials.set(color, material);
+    }
+    return material;
+  }
+
+  /** Throw a handful of little cubes out of a point: the dust of a broken or placed block. */
+  function burst(x, y, z, color, count = 12, power = 3.2) {
+    const material = dustMaterialFor(color);
+    for (let i = 0; i < count; i += 1) {
+      const mote = dust[dustCursor];
+      dustCursor = (dustCursor + 1) % DUST_COUNT;
+      const angle = Math.random() * Math.PI * 2;
+      const speed = power * (0.45 + Math.random() * 0.75);
+      mote.vx = Math.cos(angle) * speed * 0.8;
+      mote.vz = Math.sin(angle) * speed * 0.8;
+      mote.vy = (0.25 + Math.random() * 0.9) * speed;
+      mote.scale = 0.55 + Math.random() * 0.85;
+      mote.maxLife = 0.38 + Math.random() * 0.34;
+      mote.life = mote.maxLife;
+      mote.mesh.material = material;
+      mote.mesh.position.set(
+        x + (Math.random() - 0.5) * 0.7,
+        y + (Math.random() - 0.5) * 0.7,
+        z + (Math.random() - 0.5) * 0.7,
+      );
+      mote.mesh.rotation.set(Math.random() * 3, Math.random() * 3, 0);
+      mote.mesh.scale.setScalar(mote.scale);
+      mote.mesh.visible = true;
+    }
+  }
+
+  function updateDust(dt, gravity) {
+    if (dt <= 0) return;
+    const pull = gravity > 0 ? -1 : 1; // positive gravity falls toward -y
+    const damping = Math.max(0, 1 - dt * 1.6);
+    for (const mote of dust) {
+      if (mote.life <= 0) continue;
+      mote.life -= dt;
+      if (mote.life <= 0) {
+        mote.mesh.visible = false;
+        continue;
+      }
+      mote.vy += pull * DUST_PULL * dt;
+      mote.vx *= damping;
+      mote.vz *= damping;
+      mote.mesh.position.x += mote.vx * dt;
+      mote.mesh.position.y += mote.vy * dt;
+      mote.mesh.position.z += mote.vz * dt;
+      mote.mesh.rotation.x += dt * 5;
+      mote.mesh.rotation.y += dt * 7;
+      mote.mesh.scale.setScalar(mote.scale * (mote.life / mote.maxLife));
+    }
+  }
+
   // --- the outline on the aimed block ---
   const aimMaterial = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.85 });
   aimMaterial.name = MATERIAL_NAMES.aim;
-  const aimGeometry = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.004, 1.004, 1.004));
-  const aim = new THREE.LineSegments(aimGeometry, aimMaterial);
+  const aim = new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(1.004, 1.004, 1.004)),
+    aimMaterial,
+  );
   aim.visible = false;
   scene.add(aim);
 
-  // --- sections ---
+  // --- sections -----------------------------------------------------------------------
   // Each section owns one SectionMeshBuilder whose vertex arrays are refilled in place. The
-  // BufferGeometry keeps pointing at those arrays and only uploads the span the rebuild wrote,
+  // BufferGeometry keeps pointing at those arrays and uploads only the span a rebuild wrote,
   // so an edit allocates no new mesh and no new vertex memory after the first build.
   const chunkGroup = new THREE.Group();
   scene.add(chunkGroup);
   const chunks = new Map();
+  const stats = { buildMs: 0, sections: 0, lastRemeshMs: 0, remeshCount: 0, remeshTotalMs: 0 };
 
-  /** Tell three to re-upload just the elements this rebuild touched, not the whole buffer. */
+  /** Tell three to re-upload only the elements this rebuild touched. */
   function touchAttribute(attribute, usedElements) {
     attribute.clearUpdateRanges();
     attribute.addUpdateRange(0, usedElements);
@@ -262,7 +446,7 @@ export function createRenderer(canvas, world) {
     return { geometry, mesh, version: -1 };
   }
 
-  function disposeChunk(key) {
+  function dropChunk(key) {
     const entry = chunks.get(key);
     if (!entry) return;
     for (const part of [entry.solid, entry.glass]) {
@@ -299,8 +483,7 @@ export function createRenderer(canvas, world) {
     geometry.setDrawRange(0, bucket.indexCount);
   }
 
-  /** How many sections actually have faces to draw (empty ones keep their builder, not a mesh). */
-  function countVisibleSections() {
+  function visibleSectionCount() {
     let count = 0;
     for (const entry of chunks.values()) {
       if ((entry.solid && entry.solid.mesh.visible) || (entry.glass && entry.glass.mesh.visible)) count += 1;
@@ -318,8 +501,8 @@ export function createRenderer(canvas, world) {
     }
     const builder = entry.builder.build(world, cx, cy, cz);
     if (builder.solid.vertices === 0 && builder.glass.vertices === 0) {
-      // Keep the builder (and its vertex memory) even when the section empties out: digging the
-      // last block of a section should not make the next block there allocate a new one.
+      // Keep the builder and its memory even when the section empties out: digging a section
+      // bare should not make the next block placed there allocate a new one.
       if (entry.solid) entry.solid.mesh.visible = false;
       if (entry.glass) entry.glass.mesh.visible = false;
       return;
@@ -344,10 +527,16 @@ export function createRenderer(canvas, world) {
 
   /** Rebuild every section: the whole island pair, from scratch. */
   function buildAll() {
-    for (const key of [...chunks.keys()]) disposeChunk(key);
+    for (const key of [...chunks.keys()]) dropChunk(key);
     stonesGroup.clear();
+    shardsGroup.clear();
+    ringsGroup.clear();
     boundStones = null;
-    stoneSprites = [];
+    boundShards = null;
+    boundRings = null;
+    stoneViews = [];
+    shardViews = [];
+    ringViews = [];
     const started = performance.now();
     for (let cy = 0; cy < SECTION_Y; cy += 1) {
       for (let cz = 0; cz < SECTION_Z; cz += 1) {
@@ -355,13 +544,13 @@ export function createRenderer(canvas, world) {
       }
     }
     stats.buildMs = performance.now() - started;
-    stats.sections = countVisibleSections();
+    stats.sections = visibleSectionCount();
   }
 
   /**
-   * Rebuild only the sections an edit touched (the world hands back the edited one, the game
-   * adds the neighbours a face can reach across). This is the hot path after mining or
-   * placing: a handful of sections, a few milliseconds.
+   * Rebuild only the sections an edit touched (the world names the edited one, the rules add
+   * the neighbours a face can reach across). This is the hot path after mining or placing: a
+   * handful of sections, a few milliseconds.
    */
   function remeshSections(sections) {
     const started = performance.now();
@@ -373,36 +562,85 @@ export function createRenderer(canvas, world) {
     return elapsed;
   }
 
-  const stats = { buildMs: 0, sections: 0, lastRemeshMs: 0, remeshCount: 0, remeshTotalMs: 0 };
-
   function resize() {
     const width = canvas.clientWidth || window.innerWidth;
     const height = canvas.clientHeight || window.innerHeight;
-    if (canvas.width === Math.floor(width * renderer.getPixelRatio()) && canvas.height === Math.floor(height * renderer.getPixelRatio())) return;
+    const pixelRatio = renderer.getPixelRatio();
+    if (canvas.width === Math.floor(width * pixelRatio) && canvas.height === Math.floor(height * pixelRatio)) {
+      return;
+    }
     renderer.setSize(width, height, false);
     camera.aspect = width / Math.max(1, height);
     camera.updateProjectionMatrix();
   }
 
-  /** Paint one frame of `game` at wall-clock `time` (seconds), used to bob and spin stones. */
+  let lastTime = 0;
+
+  /** Paint one frame of `game` at `time` seconds, used to bob and spin the pickups. */
   function draw(game, time) {
     resize();
     bindStones();
-    const player = game.player;
-    camera.position.set(player.x, player.y + EYE_HEIGHT, player.z);
-    camera.rotation.set(player.pitch, player.yaw, 0);
+    bindShards();
+    bindRings();
 
-    for (const sprite of stoneSprites) {
-      const stone = sprite.stone;
-      sprite.root.visible = !stone.taken;
-      if (stone.taken) continue;
-      const bob = Math.sin(time * 1.7 + stone.phase) * 0.11;
-      sprite.root.position.set(stone.x, stone.y + bob, stone.z);
-      sprite.root.rotation.y = time * 0.9 + stone.phase;
-      sprite.core.rotation.y = -time * 1.4;
+    const player = game.player;
+    const dt = Math.min(0.05, Math.max(0, time - lastTime));
+    lastTime = time;
+    updateDust(dt, player.gravity);
+
+    if (game.state.mode === MODE_TITLE) {
+      // A slow orbit around the island pair: the title is a live view of the world.
+      const angle = time * 0.16 + 0.85;
+      camera.position.set(
+        ORBIT.x + Math.cos(angle) * ORBIT.radius,
+        ORBIT.height + Math.sin(time * 0.21) * 2.6,
+        ORBIT.z + Math.sin(angle) * ORBIT.radius,
+      );
+      camera.lookAt(ORBIT.x, ORBIT.y, ORBIT.z);
+    } else {
+      camera.position.set(player.x, player.y + EYE_HEIGHT, player.z);
+      camera.rotation.set(player.pitch, player.yaw, 0);
     }
 
-    if (player.gravity < 0) sunHalo.material.opacity = 0.5;
+    for (const view of stoneViews) {
+      const stone = view.stone;
+      view.root.visible = !stone.taken;
+      if (stone.taken) continue;
+      const bob = Math.sin(time * 1.7 + stone.phase) * 0.11;
+      view.root.position.set(stone.x, stone.y + bob, stone.z);
+      view.root.rotation.y = time * 0.9 + stone.phase;
+      view.core.rotation.y = -time * 1.4;
+    }
+
+    for (const view of shardViews) {
+      const shard = view.shard;
+      view.root.visible = !shard.taken;
+      if (shard.taken) continue;
+      const bob = Math.sin(time * 1.25 + shard.phase) * 0.16;
+      view.root.position.set(shard.x, shard.y + bob, shard.z);
+      view.root.rotation.y = -time * 0.7 + shard.phase;
+      view.root.rotation.x = 0.35;
+      view.core.rotation.y = time * 1.8;
+      view.root.scale.setScalar(1 + Math.sin(time * 2.3 + shard.phase) * 0.05);
+    }
+
+    for (const view of ringViews) {
+      const ring = view.ring;
+      view.halo.scale.setScalar(5.4 + Math.sin(time * 1.8 + ring.phase) * 0.5);
+      view.root.rotation.y = time * 0.11 + ring.phase;
+      for (let i = 0; i < view.beads.length; i += 1) {
+        const turn = time * 1.45 + ring.phase + (i * Math.PI * 2) / view.beads.length;
+        view.beads[i].position.set(
+          Math.cos(turn) * ring.radius,
+          Math.sin(turn * 2 + ring.phase) * 0.12,
+          Math.sin(turn) * ring.radius,
+        );
+      }
+    }
+
+    // The sun's halo brightens while the sky is pulling the walker up.
+    sunHalo.material.opacity = player.gravity < 0 ? 0.5 : 0.38;
+
     const target = game.state.mode === MODE_PLAY ? game.state.target : null;
     if (target && target.id) {
       aim.visible = true;
@@ -414,5 +652,16 @@ export function createRenderer(canvas, world) {
     renderer.render(scene, camera);
   }
 
-  return { renderer, scene, camera, atlas, draw, buildAll, remeshSections, stats, materialNames: MATERIAL_NAMES };
+  return {
+    renderer,
+    scene,
+    camera,
+    atlas,
+    draw,
+    burst,
+    buildAll,
+    remeshSections,
+    stats,
+    materialNames: MATERIAL_NAMES,
+  };
 }
